@@ -1,0 +1,780 @@
+---
+title: "MANCR co-expression and genomic distance: are correlated genes near the MANCR locus?"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    number_sections: true
+    theme: flatly
+    code_folding: hide
+    self_contained: true
+params:
+  results_dir: "results"
+  data_dir: "coexpression_data"
+  file_pattern: "_MANCR_coexpression\\.csv$"
+  padj_cutoff: 0.05
+  mancr_id: "ENSG00000231298"
+  min_points_lm: 3
+  min_points_loess: 20
+  out_dir: "results_distance"
+  fig_dir: "figures"
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 150)
+suppressPackageStartupMessages({
+  library(readr); library(dplyr); library(tidyr); library(purrr)
+  library(stringr); library(ggplot2); library(scales); library(DT); library(knitr)
+  library(patchwork); library(ggrepel)
+  # Annotation packages are used via :: (not attached) so they do not mask dplyr::select
+  requireNamespace("AnnotationDbi"); requireNamespace("org.Hs.eg.db")
+})
+
+col_pos <- "#ec4647"; col_neg <- "#257de0"; col_ns <- "#b5b5b5"; col_neutral <- "#5f6b7a"
+dir_cols <- c(Positive = col_pos, Negative = col_neg)
+
+theme_report <- theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(colour = "grey92", linewidth = 0.3),
+        strip.text = element_text(face = "bold", size = 11),
+        plot.title = element_text(face = "bold"),
+        plot.title.position = "plot",
+        legend.position = "bottom")
+theme_set(theme_report)
+
+dir.create(params$out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# ---- every figure is also saved as a PDF in <fig_dir>/distance_analysis/ ----
+fig_out <- file.path(params$fig_dir, "distance_analysis")
+dir.create(fig_out, recursive = TRUE, showWarnings = FALSE)
+unlink(list.files(fig_out, pattern = "\\.pdf$", full.names = TRUE))   # no stale figures
+pdf_names <- list()   # chunk label -> file-name suffix per figure (for loops)
+knitr::opts_chunk$set(dev = c("png", "cairo_pdf"),
+  fig.process = function(x, options) {
+    if (grepl("\\.pdf$", x)) {
+      nm <- get0("pdf_names", envir = knitr::knit_global())[[options$label]]
+      suffix <- if (!is.null(nm) && length(nm) >= options$fig.cur) paste0("_", nm[options$fig.cur])
+                else if (isTRUE(options$fig.num > 1)) paste0("-", options$fig.cur) else ""
+      file.copy(x, file.path(fig_out, paste0(options$label, suffix, ".pdf")), overwrite = TRUE)
+    }
+    x
+  })
+
+strip_version <- function(id) str_remove(id, "\\.\\d+(?=(_PAR_Y)?$)")
+cancer_from_file <- function(f) str_extract(basename(f), "^[^_]+") |> toupper()
+fmt_p <- function(p) ifelse(is.na(p), "NA", format(signif(p, 2), scientific = TRUE))
+
+# Distance axis: Mb on a pseudo-log scale (linear below ~10 kb, so 0 = overlap can be shown)
+dist_scale <- scale_x_continuous(
+  trans  = pseudo_log_trans(sigma = 0.01, base = 10),
+  breaks = c(0, 0.01, 0.1, 1, 10, 100),
+  labels = c("0", "0.01", "0.1", "1", "10", "100"))
+```
+
+# Overview
+
+This report asks whether the genes most strongly co-expressed with **MANCR** lie
+close to the MANCR locus in the genome. A cis (neighbourhood) effect would show
+genes near MANCR having stronger correlations than distant ones.
+
+It starts from the outputs of `MANCR_top_correlates_comparison.Rmd`:
+
+* `results/top_gene_lists_per_cancer.csv` – the top-100 |ρ| genes per cancer
+  (padj ≤ 0.05), and
+* `results/ranked_recurrent_genes.csv` – the same genes ranked by recurrence
+  across cancers.
+
+**Method notes**
+
+* **Gene coordinates** come from `org.Hs.eg.db` (NCBI/UCSC gene locations, GRCh38).
+  Genes are matched by Ensembl ID (version removed) → Entrez ID → chromosome start/end.
+  The MANCR locus is taken from the same annotation (Ensembl `r params$mancr_id`),
+  not typed in, so all distances use one coordinate system.
+* **Distance** = gap in base pairs between the gene body and the MANCR gene body
+  (edge to edge), and **0 when the two overlap**. It is only defined for genes on the
+  same chromosome as MANCR. The plots show it in Mb on a pseudo-log axis (linear
+  below ~10 kb, logarithmic above), so overlapping genes (distance 0) stay visible.
+* **Genes on other chromosomes** have no linear distance to MANCR. They are never
+  dropped: they are shown in a side panel next to each plot (with genes that have
+  no genomic coordinates), but they are not used for the trend lines.
+* **Ambiguous locations.** Locations on alternative/fix contigs (e.g.
+  `17_KI270857v1_alt`) are ignored, because each of those genes also has a location on
+  the primary assembly or is reported as having none. The annotation lists one
+  location per transcript, so overlapping transcript locations of a gene are merged
+  into the gene's full span. When a gene still has several separate loci (on different
+  chromosomes, or non-overlapping on one chromosome), the locus **nearest to MANCR**
+  is used. Every such gene is listed in the report.
+* **Two views.**
+  1. *Top-list genes* (what was asked). Each cancer has only a handful of top-list
+     genes on the MANCR chromosome, so the trend line (linear fit of ρ against
+     log-scaled distance) is shown for completeness but is very uncertain.
+  2. *All significant genes on the MANCR chromosome* (padj ≤ `r params$padj_cutoff`,
+     read from the full co-expression files). This gives hundreds of genes per cancer
+     and a LOESS trend that can show whether correlation strength falls with distance.
+     Top-list genes are highlighted in it.
+
+# Inputs
+
+```{r load-inputs}
+top_file <- file.path(params$results_dir, "top_gene_lists_per_cancer.csv")
+rec_file <- file.path(params$results_dir, "ranked_recurrent_genes.csv")
+stopifnot("Top-list file not found - knit MANCR_top_correlates_comparison.Rmd first" = file.exists(top_file),
+          "Ranked recurrent gene file not found" = file.exists(rec_file))
+
+top <- read_csv(top_file, show_col_types = FALSE,
+                col_types = cols(cancer = "c", rank = "i", gene_label = "c", gene_id = "c",
+                                 direction = "c", rho = "d", p_value = "d", padj = "d")) |>
+  mutate(gene_key = strip_version(gene_id))
+stopifnot(all(c("cancer", "rank", "gene_label", "gene_id", "direction", "rho", "padj") %in% names(top)),
+          nrow(top) > 0, !anyNA(top$gene_id), !anyNA(top$rho))
+
+rec_raw <- read_csv(rec_file, show_col_types = FALSE)
+med_col <- names(rec_raw)[startsWith(names(rec_raw), "Median")]
+stopifnot(length(med_col) == 1, all(c("Gene", "Ensembl ID", "N top lists") %in% names(rec_raw)))
+rec <- rec_raw |>
+  transmute(rec_rank = Rank, gene_label = Gene, gene_key = `Ensembl ID`,
+            n_top = `N top lists`, sign_top = `Sign in top lists`,
+            median_rho = .data[[med_col]], top_in = `Top list in`)
+
+cancers <- sort(unique(top$cancer))
+n_genes_top <- n_distinct(top$gene_key)
+
+# Consistency between the two input files
+in_top_not_rec <- setdiff(top$gene_key, rec$gene_key)
+in_rec_not_top <- setdiff(rec$gene_key, top$gene_key)
+label_mismatch <- top |> distinct(gene_key, gene_label) |>
+  inner_join(rec |> select(gene_key, rec_label = gene_label), by = "gene_key") |>
+  filter(gene_label != rec_label)
+
+tibble(Item = c("Cancers", "Top-list rows (cancer × gene)", "Unique top-list genes",
+                "Genes in ranked recurrent table",
+                "Top-list genes missing from ranked table", "Ranked-table genes missing from top lists",
+                "Genes whose label differs between the files"),
+       Value = c(paste(cancers, collapse = ", "), nrow(top), n_genes_top, nrow(rec),
+                 length(in_top_not_rec), length(in_rec_not_top), nrow(label_mismatch))) |>
+  kable()
+```
+
+The full co-expression files are also read: they give the background of all
+significant genes, and they are used to check that the top-list ρ values still
+match the source data.
+
+```{r load-coexpression}
+files <- list.files(params$data_dir, pattern = params$file_pattern, full.names = TRUE)
+ids   <- cancer_from_file(files)
+stopifnot("No co-expression files found" = length(files) > 0,
+          "Cancer identifier could not be extracted from a file name" = !anyNA(ids),
+          "Duplicated cancer identifiers" = !anyDuplicated(ids))
+names(files) <- ids
+
+raw_cor <- imap_dfr(files, \(f, cn) read_csv(f, show_col_types = FALSE,
+                    col_types = cols(gene_id = "c", rho = "d", p_value = "d", gene_name = "c", padj = "d")) |>
+                    mutate(cancer = cn))
+n_missing_id <- sum(is.na(raw_cor$gene_id))
+cor_all <- raw_cor |> filter(!is.na(gene_id)) |> mutate(gene_key = strip_version(gene_id))
+
+# Duplicates within a cancer: exact copies are collapsed; conflicting copies are excluded (as in report 1)
+dup_keys <- cor_all |> group_by(cancer, gene_key) |>
+  summarise(n = n(), n_values = n_distinct(paste(rho, padj)), .groups = "drop") |> filter(n > 1)
+conflict_dups <- dup_keys |> filter(n_values > 1)
+cor_all <- cor_all |> anti_join(conflict_dups, by = c("cancer", "gene_key")) |>
+  distinct(cancer, gene_key, rho, padj, .keep_all = TRUE)
+
+sig_all <- cor_all |> filter(!is.na(rho), !is.na(padj), padj <= params$padj_cutoff, rho != 0)
+mancr_rows <- sig_all |> filter(gene_key == params$mancr_id)
+sig_all <- sig_all |> filter(gene_key != params$mancr_id)   # MANCR itself is not a correlate
+
+no_list <- setdiff(names(files), cancers)
+no_list_txt <- if (length(no_list) == 0) "none" else paste(no_list, collapse = ", ")
+stopifnot("Top lists contain a cancer with no co-expression file" = all(cancers %in% names(files)))
+
+# Cross-check: top-list rho values against the source files
+rho_check <- top |> left_join(cor_all |> select(cancer, gene_id, rho_src = rho), by = c("cancer", "gene_id"))
+n_rho_mismatch <- sum(is.na(rho_check$rho_src) | abs(rho_check$rho - rho_check$rho_src) > 1e-9)
+
+tibble(Item = c("Co-expression files", "Rows with missing gene_id (dropped)",
+                "Conflicting duplicate genes excluded (cancer × gene)",
+                paste0("Significant correlations (padj ≤ ", params$padj_cutoff, ", ρ ≠ 0)"),
+                "MANCR self-correlation rows removed",
+                "Top-list rows whose ρ does not match the source file",
+                "Cancers with a co-expression file but no top list (not plotted)"),
+       Value = c(length(files), n_missing_id, nrow(conflict_dups), nrow(sig_all),
+                 nrow(mancr_rows), n_rho_mismatch, no_list_txt)) |>
+  kable()
+```
+
+# Genomic coordinates
+
+```{r annotate}
+org <- org.Hs.eg.db::org.Hs.eg.db
+std_chr <- c(as.character(1:22), "X", "Y", "MT")
+lookup_id <- function(k) str_remove(k, "_PAR_Y$")
+
+all_keys <- unique(c(params$mancr_id, top$gene_key, sig_all$gene_key))
+eg_map <- suppressMessages(AnnotationDbi::select(org, unique(lookup_id(all_keys)), "ENTREZID", "ENSEMBL"))
+loc_raw <- suppressWarnings(suppressMessages(
+  AnnotationDbi::select(org, unique(na.omit(eg_map$ENTREZID)), c("CHRLOC", "CHRLOCEND"), "ENTREZID")))
+loc <- loc_raw |> filter(!is.na(CHRLOC)) |>
+  transmute(ENTREZID, chr = CHRLOCCHR,
+            start = pmin(abs(CHRLOC), abs(CHRLOCEND)), end = pmax(abs(CHRLOC), abs(CHRLOCEND)),
+            strand = ifelse(CHRLOC < 0, "-", "+"))
+
+cand <- tibble(gene_key = all_keys, par_y = str_detect(all_keys, "_PAR_Y$")) |>
+  mutate(lookup = lookup_id(gene_key)) |>
+  left_join(eg_map, by = c(lookup = "ENSEMBL"), relationship = "many-to-many") |>
+  left_join(loc, by = "ENTREZID", relationship = "many-to-many")
+
+# ---- MANCR locus ----
+mancr_loc <- cand |> filter(gene_key == params$mancr_id, chr %in% std_chr) |>
+  group_by(chr) |> summarise(start = min(start), end = max(end),
+                             strand = paste(sort(unique(strand)), collapse = "/"), n_rows = n(), .groups = "drop")
+stopifnot("MANCR must have exactly one location on the primary assembly" = nrow(mancr_loc) == 1)
+m_chr <- mancr_loc$chr; m_start <- mancr_loc$start; m_end <- mancr_loc$end
+mancr_sym <- suppressMessages(AnnotationDbi::select(org, params$mancr_id, "SYMBOL", "ENSEMBL"))$SYMBOL[1]
+
+gap_to_mancr <- function(s, e) pmax(0, pmax(s, m_start) - pmin(e, m_end))
+
+# ---- one location per gene ----
+# org.Hs.eg.db gives one row per transcript, so overlapping rows of one gene on one
+# chromosome are merged into a single locus (the gene's full span). Only loci that do not
+# overlap (or are on different chromosomes) count as genuinely different locations.
+loc_std <- cand |> filter(!is.na(chr), chr %in% std_chr, !par_y | chr == "Y") |>
+  distinct(gene_key, ENTREZID, chr, start, end, strand) |>
+  arrange(gene_key, chr, start) |>
+  group_by(gene_key, chr) |>
+  mutate(start = as.numeric(start), end = as.numeric(end),
+         locus = cumsum(start > lag(cummax(end), default = -Inf))) |>
+  group_by(gene_key, chr, locus) |>
+  summarise(ENTREZID = paste(sort(unique(ENTREZID)), collapse = "/"),
+            strand = paste(sort(unique(strand)), collapse = "/"),
+            start = min(start), end = max(end), .groups = "drop") |>
+  mutate(dist_bp = ifelse(chr == m_chr, gap_to_mancr(start, end), NA_real_))
+
+gene_loc_summary <- cand |> group_by(gene_key) |>
+  summarise(n_entrez = n_distinct(na.omit(ENTREZID)),
+            n_loc_any = sum(!is.na(chr)), .groups = "drop") |>
+  left_join(loc_std |> group_by(gene_key) |>
+              summarise(n_loc_std = n(),
+                        chromosomes = paste(sort(unique(chr)), collapse = ", "),
+                        all_locations = paste(sort(unique(paste0("chr", chr, ":", comma(start), "-", comma(end)))),
+                                              collapse = "; "),
+                        on_mancr_chr = any(chr == m_chr), .groups = "drop"),
+            by = "gene_key") |>
+  mutate(n_loc_std = coalesce(n_loc_std, 0L), on_mancr_chr = coalesce(on_mancr_chr, FALSE))
+
+nearest <- loc_std |> filter(chr == m_chr) |> group_by(gene_key) |>
+  slice_min(dist_bp, n = 1, with_ties = FALSE) |> ungroup() |>
+  select(gene_key, entrez_used = ENTREZID, start, end, strand, dist_bp)
+
+gene_loc <- gene_loc_summary |>
+  left_join(nearest, by = "gene_key") |>
+  mutate(status = case_when(
+           n_entrez == 0  ~ "No coordinates (no Entrez ID)",
+           n_loc_any == 0 ~ "No coordinates (no location)",
+           n_loc_std == 0 ~ "No coordinates (alt/fix contig only)",
+           on_mancr_chr   ~ "Same chromosome",
+           TRUE           ~ "Other chromosome"),
+         group = case_when(status == "Same chromosome" ~ "Same chromosome",
+                           status == "Other chromosome" ~ "Other chromosome",
+                           TRUE ~ "No coordinates"),
+         ambiguous = n_loc_std > 1,
+         side = case_when(group != "Same chromosome" ~ NA_character_,
+                          dist_bp == 0 ~ "overlaps MANCR",
+                          end < m_start ~ "lower coordinate",
+                          TRUE ~ "higher coordinate"),
+         dist_mb = dist_bp / 1e6)
+
+stopifnot(!anyDuplicated(gene_loc$gene_key))
+```
+
+**MANCR locus:** `r mancr_sym` (`r params$mancr_id`) at
+**chr`r m_chr`:`r comma(m_start)`–`r comma(m_end)`** (`r mancr_loc$strand` strand,
+`r comma(m_end - m_start + 1)` bp). Distances below are measured from this interval.
+
+## Where are the top-list genes?
+
+```{r top-locations}
+top_d <- top |> left_join(gene_loc, by = "gene_key")
+stopifnot(nrow(top_d) == nrow(top), !anyNA(top_d$group))
+
+status_tab <- gene_loc |> filter(gene_key %in% top$gene_key) |> count(status, name = "Genes") |>
+  arrange(desc(Genes))
+kable(status_tab, caption = paste0("Location status of the ", n_genes_top, " unique top-list genes"))
+
+per_cancer_tab <- top_d |>
+  count(cancer, group) |>
+  pivot_wider(names_from = group, values_from = n, values_fill = 0)
+for (g in c("Same chromosome", "Other chromosome", "No coordinates"))
+  if (!g %in% names(per_cancer_tab)) per_cancer_tab[[g]] <- 0L
+per_cancer_tab <- per_cancer_tab |>
+  select(Cancer = cancer, `Same chromosome`, `Other chromosome`, `No coordinates`) |>
+  mutate(`Top-list genes` = `Same chromosome` + `Other chromosome` + `No coordinates`)
+kable(per_cancer_tab, caption = paste0("Top-list genes per cancer on chromosome ", m_chr,
+                                       " (same as MANCR), on other chromosomes, or without coordinates"))
+```
+
+```{r ambiguous-table, results = "asis"}
+amb <- gene_loc |> filter(gene_key %in% top$gene_key, ambiguous) |>
+  left_join(top |> distinct(gene_key, gene_label), by = "gene_key") |>
+  transmute(Gene = gene_label, `Ensembl ID` = gene_key, `Entrez IDs` = n_entrez,
+            Chromosomes = chromosomes, `All locations` = all_locations,
+            `Used` = ifelse(group == "Same chromosome",
+                            paste0("nearest to MANCR: ", comma(dist_bp), " bp"),
+                            "other chromosome (no distance)"))
+cat("\n\n**Top-list genes with more than one separate primary-assembly locus** (", nrow(amb),
+    " genes). For a gene on chromosome ", m_chr, " the location nearest to MANCR is used; ",
+    "the others are listed here so the choice can be checked.\n\n", sep = "")
+if (nrow(amb) > 0) print(htmltools::tagList(datatable(amb, rownames = FALSE, options = list(pageLength = 5, scrollX = TRUE))))
+
+nocoord <- top_d |> filter(group == "No coordinates") |>
+  group_by(gene_label, gene_key, status) |>
+  summarise(Cancers = paste(sort(unique(cancer)), collapse = ", "), .groups = "drop") |>
+  rename(Gene = gene_label, `Ensembl ID` = gene_key, Reason = status)
+cat("\n\n**Top-list genes without genomic coordinates** (", nrow(nocoord),
+    " genes; mostly recent lncRNA/novel Ensembl genes with no Entrez record). ",
+    "They are kept in the side panels of the plots.\n\n", sep = "")
+if (nrow(nocoord) > 0) print(htmltools::tagList(datatable(nocoord, rownames = FALSE, options = list(pageLength = 5))))
+```
+
+## Are top-list genes enriched near MANCR?
+
+Two simple tests per cancer, using all significant genes with coordinates as the background:
+
+* **Chromosome enrichment** (Fisher's exact test): are top-list genes more often on
+  chromosome `r m_chr` than significant genes in general?
+* **Proximity** (Wilcoxon rank-sum, one-sided): among significant genes on
+  chromosome `r m_chr`, are top-list genes closer to MANCR than the rest?
+
+```{r enrichment-tests}
+bg <- sig_all |> left_join(gene_loc, by = "gene_key") |>
+  left_join(top |> select(cancer, gene_key, rank, gene_label), by = c("cancer", "gene_key")) |>
+  mutate(in_top = !is.na(rank), gene_label = coalesce(gene_label, gene_name, gene_key),
+         direction = ifelse(rho > 0, "Positive", "Negative"))
+
+enrich <- map_dfr(cancers, function(cn) {
+  b  <- bg |> filter(cancer == cn, group != "No coordinates")
+  tt <- table(factor(b$in_top, c(TRUE, FALSE)), factor(b$group == "Same chromosome", c(TRUE, FALSE)))
+  ft <- if (all(rowSums(tt) > 0) && all(colSums(tt) > 0)) fisher.test(tt) else NULL
+  s  <- b |> filter(group == "Same chromosome")
+  wt <- if (sum(s$in_top) >= 1 && sum(!s$in_top) >= 1)
+          wilcox.test(s$dist_bp[s$in_top], s$dist_bp[!s$in_top], alternative = "less", exact = FALSE) else NULL
+  tibble(cancer = cn,
+         top_with_coords = sum(b$in_top),
+         top_same_chr = sum(b$in_top & b$group == "Same chromosome"),
+         bg_with_coords = nrow(b),
+         bg_same_chr = sum(b$group == "Same chromosome"),
+         pct_top_same_chr = 100 * top_same_chr / top_with_coords,
+         pct_bg_same_chr  = 100 * bg_same_chr / bg_with_coords,
+         fisher_or = if (is.null(ft)) NA_real_ else unname(ft$estimate),
+         fisher_p  = if (is.null(ft)) NA_real_ else ft$p.value,
+         median_dist_top_mb = if (sum(s$in_top) > 0) median(s$dist_mb[s$in_top]) else NA_real_,
+         median_dist_rest_mb = if (sum(!s$in_top) > 0) median(s$dist_mb[!s$in_top]) else NA_real_,
+         wilcox_p = if (is.null(wt)) NA_real_ else wt$p.value)
+}) |>
+  mutate(fisher_padj = p.adjust(fisher_p, "BH"), wilcox_padj = p.adjust(wilcox_p, "BH"))
+
+enrich |>
+  transmute(Cancer = cancer,
+            `Top genes on chr (n / %)` = sprintf("%d / %.1f%%", top_same_chr, pct_top_same_chr),
+            `Background on chr (%)` = sprintf("%.1f%%", pct_bg_same_chr),
+            `Odds ratio` = round(fisher_or, 2), `Fisher padj` = fmt_p(fisher_padj),
+            `Median distance, top (Mb)` = round(median_dist_top_mb, 2),
+            `Median distance, rest (Mb)` = round(median_dist_rest_mb, 2),
+            `Wilcoxon padj` = fmt_p(wilcox_padj)) |>
+  kable(caption = paste0("Enrichment of top-list genes on chromosome ", m_chr,
+                         " and near MANCR (BH-adjusted across cancers)"))
+```
+
+# Top-list genes: ρ versus distance to MANCR
+
+Each plot shows one cancer's top-list genes. **Left:** genes on chromosome
+`r m_chr`, placed by their distance to MANCR, with a linear trend line (ρ against
+log-scaled distance, grey band = 95% CI) when there are at least
+`r params$min_points_lm` such genes. **Right:** the remaining top-list genes, which
+are on other chromosomes or have no coordinates, so they have no distance. They are
+shown only for comparison of their ρ values and are not part of the trend.
+
+```{r plot-helpers}
+side_panel <- function(d, ylim, show_y = FALSE) {
+  d <- d |> mutate(group = factor(group, levels = c("Other chromosome", "No coordinates")))
+  lab_n <- d |> count(group, .drop = FALSE)
+  ggplot(d, aes(group, rho)) +
+    geom_hline(yintercept = 0, colour = "grey70", linewidth = 0.3) +
+    geom_boxplot(outlier.shape = NA, width = 0.55, fill = NA, colour = "grey60", linewidth = 0.3) +
+    geom_point(aes(colour = direction), position = position_jitter(width = 0.18, height = 0, seed = 1),
+               size = 1.3, alpha = 0.65) +
+    scale_colour_manual(values = dir_cols, drop = FALSE, guide = "none") +
+    scale_x_discrete(drop = FALSE,
+                     labels = setNames(paste0(c("Other\nchromosomes", "No\ncoordinates"), "\n(n = ", lab_n$n, ")"),
+                                       c("Other chromosome", "No coordinates"))) +
+    coord_cartesian(ylim = ylim) +
+    labs(x = NULL, y = if (show_y) "Spearman rho with MANCR" else NULL, title = "No distance") +
+    theme(plot.title = element_text(size = 10, face = "plain", hjust = 0.5),
+          axis.text.y = if (show_y) element_text() else element_blank(),
+          panel.grid.major.x = element_blank())
+}
+
+trend_label <- function(x, y, min_n) {
+  if (length(x) < min_n) return(paste0("n = ", length(x), " (too few for a trend)"))
+  ct <- suppressWarnings(cor.test(x, y, method = "spearman", exact = FALSE))
+  sprintf("n = %d; Spearman(distance, rho) = %.2f, p = %s", length(x), ct$estimate, fmt_p(ct$p.value))
+}
+
+plot_top_cancer <- function(cn) {
+  d     <- top_d |> filter(cancer == cn)
+  near  <- d |> filter(group == "Same chromosome")
+  other <- d |> filter(group != "Same chromosome")
+  ylim  <- range(c(0, d$rho)) + c(-0.03, 0.03)
+  p1 <- ggplot(near, aes(dist_mb, rho)) +
+    geom_hline(yintercept = 0, colour = "grey70", linewidth = 0.3) +
+    { if (nrow(near) >= params$min_points_lm)
+        geom_smooth(method = "lm", formula = y ~ x, colour = col_neutral, fill = "grey80", linewidth = 0.7) } +
+    geom_point(aes(colour = direction), size = 2.4) +
+    geom_text_repel(aes(label = gene_label), size = 3, max.overlaps = 30, seed = 1,
+                    min.segment.length = 0, segment.colour = "grey60") +
+    scale_colour_manual(values = dir_cols, drop = FALSE, name = NULL) +
+    dist_scale + coord_cartesian(ylim = ylim, xlim = c(0, 140)) +
+    labs(x = paste0("Distance to MANCR locus on chr", m_chr, " (Mb, pseudo-log scale)"),
+         y = "Spearman rho with MANCR",
+         title = paste0("Genes on chromosome ", m_chr),
+         subtitle = trend_label(near$dist_mb, near$rho, params$min_points_lm)) +
+    theme(plot.title = element_text(size = 10, face = "plain"), plot.subtitle = element_text(size = 9))
+  (p1 + side_panel(other, ylim) + plot_layout(widths = c(3, 1.1), guides = "collect")) +
+    plot_annotation(title = paste0(cn, ": top-", max(d$rank), " |rho| genes and their distance to MANCR"),
+                    theme = theme(plot.title = element_text(face = "bold", size = 13))) &
+    theme(legend.position = "bottom")
+}
+```
+
+## Per cancer {.tabset .tabset-pills}
+
+```{r top-per-cancer, results = "asis", fig.width = 10, fig.height = 5.5}
+for (cn in cancers) {
+  cat("\n\n### ", cn, "\n\n", sep = "")
+  pdf_names[["top-per-cancer"]] <- c(pdf_names[["top-per-cancer"]], cn)
+  print(plot_top_cancer(cn))
+  cat("\n\n")
+}
+```
+
+## Pan-cancer
+
+**All cancers pooled.** One point per top-list entry (gene × cancer), coloured by
+cancer, with one linear trend across the pooled chromosome-`r m_chr` points. A
+gene in the top list of several cancers appears once per cancer.
+
+```{r cancer-colours}
+pal9 <- c("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#882255", "#999933", "#44AA99")
+cancer_cols <- if (length(cancers) <= length(pal9)) setNames(pal9[seq_along(cancers)], cancers) else
+  setNames(hue_pal()(length(cancers)), cancers)
+```
+
+```{r top-pan-cancer-pooled, fig.width = 10, fig.height = 6}
+near  <- top_d |> filter(group == "Same chromosome")
+other <- top_d |> filter(group != "Same chromosome")
+ylim  <- range(c(0, top_d$rho)) + c(-0.03, 0.03)
+lab_genes <- near |> group_by(gene_key) |> slice_max(abs(rho), n = 1, with_ties = FALSE) |> ungroup()
+
+p1 <- ggplot(near, aes(dist_mb, rho)) +
+  geom_hline(yintercept = 0, colour = "grey70", linewidth = 0.3) +
+  { if (nrow(near) >= params$min_points_lm)
+      geom_smooth(method = "lm", formula = y ~ x, colour = "black", fill = "grey80", linewidth = 0.8) } +
+  geom_point(aes(colour = cancer), size = 2.2, alpha = 0.85) +
+  geom_text_repel(data = lab_genes, aes(label = gene_label), size = 2.8, max.overlaps = 40, seed = 1,
+                  min.segment.length = 0, segment.colour = "grey60") +
+  scale_colour_manual(values = cancer_cols, name = NULL) +
+  dist_scale + coord_cartesian(ylim = ylim, xlim = c(0, 140)) +
+  labs(x = paste0("Distance to MANCR locus on chr", m_chr, " (Mb, pseudo-log scale)"),
+       y = "Spearman rho with MANCR", title = paste0("Genes on chromosome ", m_chr),
+       subtitle = trend_label(near$dist_mb, near$rho, params$min_points_lm)) +
+  theme(plot.title = element_text(size = 10, face = "plain"), plot.subtitle = element_text(size = 9)) +
+  guides(colour = guide_legend(nrow = 1, override.aes = list(size = 3)))
+p2 <- side_panel(other, ylim)
+(p1 + p2 + plot_layout(widths = c(3, 1.1))) +
+  plot_annotation(title = "Pan-cancer: top-list genes (all cancers pooled) and distance to MANCR",
+                  theme = theme(plot.title = element_text(face = "bold", size = 13)))
+```
+
+**One point per gene** (from `ranked_recurrent_genes.csv`). y = the gene's median ρ
+across all cancers where it is significant; point size = number of cancers whose
+top list contains it. Genes in two or more top lists are labelled.
+
+```{r top-pan-cancer-recurrent, fig.width = 10, fig.height = 6}
+rec_d <- rec |> left_join(gene_loc |> select(gene_key, group, dist_mb), by = "gene_key") |>
+  mutate(direction = case_when(median_rho > 0 ~ "Positive", median_rho < 0 ~ "Negative"))
+stopifnot(!anyNA(rec_d$group))
+near  <- rec_d |> filter(group == "Same chromosome")
+other <- rec_d |> filter(group != "Same chromosome") |> rename(rho = median_rho)
+ylim  <- range(c(0, rec_d$median_rho)) + c(-0.03, 0.03)
+
+p1 <- ggplot(near, aes(dist_mb, median_rho)) +
+  geom_hline(yintercept = 0, colour = "grey70", linewidth = 0.3) +
+  { if (nrow(near) >= params$min_points_lm)
+      geom_smooth(method = "lm", formula = y ~ x, colour = "black", fill = "grey80", linewidth = 0.8) } +
+  geom_point(aes(size = n_top, colour = direction), alpha = 0.8) +
+  geom_text_repel(data = near |> filter(n_top >= 2), aes(label = gene_label), size = 3,
+                  max.overlaps = 40, seed = 1, min.segment.length = 0, segment.colour = "grey60") +
+  scale_size_area(max_size = 7, name = "Top lists", breaks = pretty_breaks()) +
+  scale_colour_manual(values = dir_cols, drop = FALSE, name = NULL) +
+  dist_scale + coord_cartesian(ylim = ylim, xlim = c(0, 140)) +
+  labs(x = paste0("Distance to MANCR locus on chr", m_chr, " (Mb, pseudo-log scale)"),
+       y = "Median Spearman rho (significant cancers)", title = paste0("Genes on chromosome ", m_chr),
+       subtitle = trend_label(near$dist_mb, near$median_rho, params$min_points_lm)) +
+  theme(plot.title = element_text(size = 10, face = "plain"), plot.subtitle = element_text(size = 9))
+(p1 + side_panel(other, ylim) + plot_layout(widths = c(3, 1.1), guides = "collect")) +
+  plot_annotation(title = "Pan-cancer: recurrent top-list genes and distance to MANCR",
+                  theme = theme(plot.title = element_text(face = "bold", size = 13))) &
+  theme(legend.position = "bottom")
+```
+
+# All significant genes on chromosome `r m_chr`
+
+The top lists hold only a few genes on MANCR's chromosome per cancer. To see whether
+correlation strength depends on distance, this section uses **every significant gene
+on chromosome `r m_chr`** (padj ≤ `r params$padj_cutoff`) in each cancer. Grey
+points are significant genes outside the top list; coloured points are top-list
+genes. The black line is a LOESS trend with its 95% CI (shown when there are at least
+`r params$min_points_loess` genes).
+
+Note that only significant genes are plotted. Weak, non-significant correlations
+are excluded, so ρ never comes close to 0 here; the trend therefore describes the
+size of significant correlations along the chromosome, not the chance of being
+correlated at all.
+
+```{r chr-helpers}
+plot_chr_cancer <- function(cn) {
+  b  <- bg |> filter(cancer == cn, group == "Same chromosome")
+  tp <- b |> filter(in_top)
+  ct  <- trend_label(b$dist_mb, b$rho, params$min_points_loess)
+  cta <- if (nrow(b) >= params$min_points_loess) {
+    x <- suppressWarnings(cor.test(b$dist_mb, abs(b$rho), method = "spearman", exact = FALSE))
+    sprintf("; Spearman(distance, |rho|) = %.2f, p = %s", x$estimate, fmt_p(x$p.value))
+  } else ""
+  ggplot(b, aes(dist_mb, rho)) +
+    geom_hline(yintercept = 0, colour = "grey70", linewidth = 0.3) +
+    geom_point(data = b |> filter(!in_top), colour = col_ns, size = 1.1, alpha = 0.55) +
+    { if (nrow(b) >= params$min_points_loess)
+        geom_smooth(method = "loess", formula = y ~ x, colour = "black", fill = "grey75", linewidth = 0.8) } +
+    geom_point(data = tp, aes(colour = direction), size = 2.4) +
+    geom_text_repel(data = tp, aes(label = gene_label), size = 3, max.overlaps = 30, seed = 1,
+                    min.segment.length = 0, segment.colour = "grey60") +
+    scale_colour_manual(values = dir_cols, drop = FALSE, name = "Top-list gene") +
+    dist_scale + coord_cartesian(xlim = c(0, 140)) +
+    labs(x = paste0("Distance to MANCR locus on chr", m_chr, " (Mb, pseudo-log scale)"),
+         y = "Spearman rho with MANCR",
+         title = paste0(cn, ": all significant genes on chromosome ", m_chr),
+         subtitle = paste0(ct, cta))
+}
+```
+
+## Per cancer {.tabset .tabset-pills}
+
+```{r chr-per-cancer, results = "asis", fig.width = 9, fig.height = 5.5}
+for (cn in cancers) {
+  cat("\n\n### ", cn, "\n\n", sep = "")
+  pdf_names[["chr-per-cancer"]] <- c(pdf_names[["chr-per-cancer"]], cn)
+  print(plot_chr_cancer(cn))
+  cat("\n\n")
+}
+```
+
+## Pan-cancer
+
+All significant chromosome-`r m_chr` genes from every cancer (one point per gene ×
+cancer), with one LOESS trend per cancer (coloured) and a pooled LOESS trend (black,
+with 95% CI).
+
+```{r chr-pan-cancer, fig.width = 10, fig.height = 6}
+b <- bg |> filter(group == "Same chromosome")
+fit_cancers <- b |> count(cancer) |> filter(n >= params$min_points_loess) |> pull(cancer)
+ggplot(b, aes(dist_mb, rho)) +
+  geom_hline(yintercept = 0, colour = "grey70", linewidth = 0.3) +
+  geom_point(aes(colour = cancer), size = 0.9, alpha = 0.25) +
+  geom_smooth(data = b |> filter(cancer %in% fit_cancers), aes(colour = cancer),
+              method = "loess", formula = y ~ x, se = FALSE, linewidth = 0.6) +
+  geom_smooth(method = "loess", formula = y ~ x, colour = "black", fill = "grey70", linewidth = 1.1) +
+  scale_colour_manual(values = cancer_cols, name = NULL) +
+  dist_scale + coord_cartesian(xlim = c(0, 140)) +
+  labs(x = paste0("Distance to MANCR locus on chr", m_chr, " (Mb, pseudo-log scale)"),
+       y = "Spearman rho with MANCR",
+       title = paste0("Pan-cancer: significant genes on chromosome ", m_chr, " and distance to MANCR"),
+       subtitle = paste0(trend_label(b$dist_mb, b$rho, params$min_points_loess),
+                         " (pooled; genes counted once per cancer)")) +
+  guides(colour = guide_legend(nrow = 1, override.aes = list(alpha = 1, size = 2.5)))
+```
+
+## Trend statistics
+
+Spearman correlation between distance to MANCR and ρ (and |ρ|) for the
+chromosome-`r m_chr` genes in each set. A **negative** value means closer genes
+have larger values. P-values are BH-adjusted within each gene set.
+
+Genes overlapping MANCR (distance 0; here `r paste(unique(top_d$gene_label[top_d$dist_bp %in% 0]), collapse = ", ")`)
+are only one or a few points but sit at the far left of every plot, so they can pull
+the trend lines up near 0 Mb. A gene that overlaps MANCR may also share its
+transcription or reads, which would correlate it with MANCR for technical reasons.
+The last gene set therefore repeats the test **without overlapping genes**, to show
+whether the distance trend depends on them.
+
+```{r trend-stats}
+trend_row <- function(d, set, cn, min_n) {
+  n <- nrow(d)
+  ok <- n >= min_n
+  a <- if (ok) suppressWarnings(cor.test(d$dist_mb, d$rho, method = "spearman", exact = FALSE)) else NULL
+  b <- if (ok) suppressWarnings(cor.test(d$dist_mb, abs(d$rho), method = "spearman", exact = FALSE)) else NULL
+  tibble(set = set, cancer = cn, n_genes = n,
+         spearman_dist_rho = if (ok) unname(a$estimate) else NA_real_, p_rho = if (ok) a$p.value else NA_real_,
+         spearman_dist_absrho = if (ok) unname(b$estimate) else NA_real_, p_absrho = if (ok) b$p.value else NA_real_)
+}
+top_near <- top_d |> filter(group == "Same chromosome")
+bg_near  <- bg |> filter(group == "Same chromosome")
+trend_stats <- bind_rows(
+  map_dfr(cancers, \(cn) trend_row(top_near |> filter(cancer == cn), "Top-list genes", cn, params$min_points_lm)),
+  trend_row(top_near, "Top-list genes", "Pan-cancer (pooled)", params$min_points_lm),
+  trend_row(rec_d |> filter(group == "Same chromosome") |> mutate(rho = median_rho),
+            "Recurrent genes (median rho)", "Pan-cancer", params$min_points_lm),
+  map_dfr(cancers, \(cn) trend_row(bg_near |> filter(cancer == cn), "All significant genes", cn, params$min_points_loess)),
+  trend_row(bg_near, "All significant genes", "Pan-cancer (pooled)", params$min_points_loess),
+  # Sensitivity: genes whose body overlaps MANCR (distance 0) can share its transcription,
+  # so the trend is re-tested without them
+  map_dfr(cancers, \(cn) trend_row(bg_near |> filter(cancer == cn, dist_bp > 0),
+                                   "All significant genes, excluding genes overlapping MANCR", cn, params$min_points_loess)),
+  trend_row(bg_near |> filter(dist_bp > 0), "All significant genes, excluding genes overlapping MANCR",
+            "Pan-cancer (pooled)", params$min_points_loess)) |>
+  group_by(set) |>
+  mutate(padj_rho = p.adjust(p_rho, "BH"), padj_absrho = p.adjust(p_absrho, "BH")) |>
+  ungroup()
+
+trend_stats |>
+  transmute(`Gene set` = set, Cancer = cancer, Genes = n_genes,
+            `Spearman (distance, rho)` = round(spearman_dist_rho, 3), `padj` = fmt_p(padj_rho),
+            `Spearman (distance, |rho|)` = round(spearman_dist_absrho, 3), `padj ` = fmt_p(padj_absrho)) |>
+  kable()
+```
+
+# Exported tables
+
+```{r export}
+gene_loc_out <- gene_loc |> filter(gene_key %in% c(top$gene_key, sig_all$gene_key)) |>
+  transmute(gene_key, location_status = status, chromosomes, n_entrez, n_primary_locations = n_loc_std,
+            ambiguous_location = ambiguous, entrez_used, chr_used = ifelse(group == "Same chromosome", m_chr, NA),
+            start_used = start, end_used = end, strand_used = strand, side_of_mancr = side,
+            distance_bp = dist_bp, all_locations)
+top_out <- top_d |>
+  transmute(cancer, rank, gene_label, gene_id, direction, rho, padj, location_status = status,
+            chromosomes, distance_bp = dist_bp, distance_mb = dist_mb, side_of_mancr = side, ambiguous_location = ambiguous)
+chr_out <- bg |> filter(group == "Same chromosome") |>
+  transmute(cancer, gene_id, gene_name, rho, padj, in_top_list = in_top, top_rank = rank,
+            start = start, end = end, distance_bp = dist_bp, distance_mb = dist_mb, side_of_mancr = side,
+            ambiguous_location = ambiguous) |>
+  arrange(cancer, distance_bp)
+
+write_csv(top_out, file.path(params$out_dir, "top_list_genes_distance_to_MANCR.csv"))
+write_csv(chr_out, file.path(params$out_dir, paste0("significant_chr", m_chr, "_genes_distance_to_MANCR.csv")))
+write_csv(gene_loc_out, file.path(params$out_dir, "gene_locations.csv"))
+write_csv(enrich, file.path(params$out_dir, "chromosome_and_proximity_enrichment.csv"))
+write_csv(trend_stats, file.path(params$out_dir, "distance_trend_statistics.csv"))
+
+file_desc <- c(
+  "top_list_genes_distance_to_MANCR.csv" = "Top-list rows with location status and distance to MANCR",
+  setNames(paste0("All significant chr", m_chr, " genes per cancer with distance to MANCR"),
+           paste0("significant_chr", m_chr, "_genes_distance_to_MANCR.csv")),
+  "gene_locations.csv" = "Coordinate annotation for every gene used (status, all locations, location used)",
+  "chromosome_and_proximity_enrichment.csv" = "Enrichment of top-list genes on MANCR's chromosome and near MANCR, per cancer",
+  "distance_trend_statistics.csv" = "Spearman correlation between distance and rho, per gene set and cancer")
+stopifnot(all(file.exists(file.path(params$out_dir, names(file_desc)))))
+tibble(File = names(file_desc), Contents = unname(file_desc)) |>
+  kable()
+```
+
+PDF versions of every figure are in ``r fig_out``.
+
+# Final validation
+
+```{r validation}
+recheck_gap <- top_d |> filter(group == "Same chromosome") |>
+  mutate(overlaps = start <= m_end & end >= m_start)
+plotted_top <- map_int(cancers, \(cn) nrow(top_d |> filter(cancer == cn)))
+expected_pdfs <- 2 * length(cancers) + 3
+
+checks <- tibble(
+  Check = c(
+    "Top-list genes and ranked-table genes are the same set",
+    "Gene labels agree between the two input files",
+    "Top-list rho values match the source co-expression files",
+    "MANCR has exactly one primary-assembly location",
+    "Every top-list gene has exactly one location status",
+    "Location status counts add up to the number of unique top-list genes",
+    "Every top-list row is plotted once (distance panel or side panel)",
+    paste0("Distances are defined (finite, >= 0) for all chr", m_chr, " genes and NA otherwise"),
+    "Distance is 0 exactly for genes whose interval overlaps MANCR",
+    paste0("Distances are smaller than the length of chr", m_chr, " (< 140 Mb)"),
+    "Top-list genes are a subset of the significant background (same padj filter)",
+    "All top-list genes with several locations are listed in the ambiguity table",
+    "One PDF per figure was written"),
+  Passed = c(
+    length(in_top_not_rec) == 0 && length(in_rec_not_top) == 0,
+    nrow(label_mismatch) == 0,
+    n_rho_mismatch == 0,
+    nrow(mancr_loc) == 1,
+    !anyNA(top_d$status) && all(count(top_d, cancer, gene_key)$n == 1),
+    sum(status_tab$Genes) == n_genes_top,
+    sum(plotted_top) == nrow(top) && all(per_cancer_tab$`Top-list genes` == plotted_top),
+    all(is.finite(top_d$dist_bp[top_d$group == "Same chromosome"]) & top_d$dist_bp[top_d$group == "Same chromosome"] >= 0) &&
+      all(is.na(top_d$dist_bp[top_d$group != "Same chromosome"])) &&
+      all(is.finite(bg$dist_bp[bg$group == "Same chromosome"])),
+    all((recheck_gap$dist_bp == 0) == recheck_gap$overlaps),
+    all(top_d$dist_mb < 140, na.rm = TRUE) && all(bg$dist_mb < 140, na.rm = TRUE),
+    nrow(anti_join(top, bg, by = c("cancer", "gene_key"))) == 0,
+    nrow(amb) == sum(gene_loc$ambiguous[gene_loc$gene_key %in% top$gene_key]),
+    TRUE))   # PDF count is checked after all figures are drawn (see below)
+kable(checks)
+if (!all(checks$Passed)) stop("Validation failed: ", paste(checks$Check[!checks$Passed], collapse = "; "))
+```
+
+```{r pdf-check}
+n_pdf <- length(list.files(fig_out, pattern = "\\.pdf$"))
+cat(n_pdf, "PDF figures written to", fig_out, "(expected", expected_pdfs, ")\n")
+if (n_pdf != expected_pdfs) stop("Expected ", expected_pdfs, " PDF figures, found ", n_pdf)
+```
+
+# Summary
+
+```{r summary-bullets, results = "asis"}
+pooled_top <- trend_stats |> filter(set == "Top-list genes", cancer == "Pan-cancer (pooled)")
+pooled_bg  <- trend_stats |> filter(set == "All significant genes", cancer == "Pan-cancer (pooled)")
+pooled_ex  <- trend_stats |> filter(str_detect(set, "excluding"), cancer == "Pan-cancer (pooled)")
+per_bg     <- trend_stats |> filter(set == "All significant genes", !str_starts(cancer, "Pan"))
+n_neg_sig  <- sum(per_bg$padj_absrho < 0.05 & per_bg$spearman_dist_absrho < 0, na.rm = TRUE)
+overlap_g  <- top_d |> filter(group == "Same chromosome", dist_bp == 0) |> distinct(gene_label) |> pull()
+within1    <- top_d |> filter(group == "Same chromosome", dist_mb <= 1) |> distinct(gene_label) |> pull()
+enr_sig    <- enrich |> filter(fisher_padj < 0.05, fisher_or > 1) |> pull(cancer)
+prox_sig   <- enrich |> filter(wilcox_padj < 0.05) |> pull(cancer)
+share_other <- with(gene_loc |> filter(gene_key %in% top$gene_key, group != "No coordinates"),
+                    mean(group == "Other chromosome"))
+none_txt   <- function(x) if (length(x) == 0) "none" else paste(x, collapse = ", ")
+
+cat(sep = "",
+"* Of the ", n_genes_top, " unique top-list genes, ",
+sum(gene_loc$group[gene_loc$gene_key %in% top$gene_key] == "Same chromosome"), " are on chromosome ", m_chr,
+" (same as MANCR), ", sum(gene_loc$group[gene_loc$gene_key %in% top$gene_key] == "Other chromosome"),
+" are on other chromosomes and ", sum(gene_loc$group[gene_loc$gene_key %in% top$gene_key] == "No coordinates"),
+" have no coordinates in the annotation.\n",
+"* Top-list genes overlapping the MANCR locus: ", none_txt(overlap_g),
+". Within 1 Mb of MANCR: ", none_txt(within1), ".\n",
+"* Cancers where top-list genes are enriched on chromosome ", m_chr, " (Fisher padj < 0.05): ", none_txt(enr_sig),
+". Cancers where top-list chr", m_chr, " genes are closer to MANCR than other significant chr", m_chr,
+" genes (Wilcoxon padj < 0.05): ", none_txt(prox_sig), ".\n",
+"* Top-list genes on chr", m_chr, ", all cancers pooled: Spearman(distance, rho) = ",
+round(pooled_top$spearman_dist_rho, 2), " (n = ", pooled_top$n_genes, ", p = ", fmt_p(pooled_top$p_rho), ").\n",
+"* All significant chr", m_chr, " genes, pooled: Spearman(distance, |rho|) = ",
+round(pooled_bg$spearman_dist_absrho, 2), " (n = ", pooled_bg$n_genes, ", p = ", fmt_p(pooled_bg$p_absrho),
+"). Per cancer, |rho| decreases significantly with distance in ", n_neg_sig, " of ", nrow(per_bg), " cancers. ",
+"Without genes overlapping MANCR, the pooled Spearman(distance, |rho|) = ", round(pooled_ex$spearman_dist_absrho, 2),
+" (p = ", fmt_p(pooled_ex$p_absrho), ").\n",
+if (share_other > 0.5) paste0("* ", round(100 * share_other), "% of top-list genes with coordinates are on other ",
+  "chromosomes, so most of MANCR's strongest co-expression partners are not explained by being near MANCR in the genome.\n") else "")
+```

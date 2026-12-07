@@ -11,7 +11,7 @@ output:
     code_folding: hide
     self_contained: true
 params:
-  data_dir: "."
+  data_dir: "coexpression_data"
   file_pattern: "_MANCR_coexpression\\.csv$"
   top_n: 50
   padj_cutoff: 0.05

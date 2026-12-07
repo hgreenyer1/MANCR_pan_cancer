@@ -20,6 +20,7 @@ params:
   go_max_size: 500
   go_padj_cutoff: 0.05
   out_dir: "results_ranked_GO"
+  fig_dir: "figures"
 ---
 
 ```{r setup, include = FALSE}
@@ -46,6 +47,27 @@ theme_set(theme_minimal(base_size = 11) +
         legend.position = "bottom"))
 
 dir.create(params$out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# --- Every figure is also saved as a PDF -------------------------------------
+# Figures are drawn with two devices: PNG (embedded in the HTML report) and
+# cairo_pdf (handles symbols such as ρ, Σ, ≥ and −). Each PDF is copied to
+# {params$fig_dir}/pan_cancer_ranked_GO/ and named after its chunk label (with a suffix when a
+# chunk draws several figures). PDFs left from earlier knits are removed first,
+# so the folder always matches the current report.
+fig_out <- file.path(params$fig_dir, "pan_cancer_ranked_GO")
+dir.create(fig_out, recursive = TRUE, showWarnings = FALSE)
+unlink(list.files(fig_out, pattern = "\\.pdf$", full.names = TRUE))
+pdf_names <- list()   # optional names for figures drawn in loops: pdf_names[[chunk label]] <- c(...)
+knitr::opts_chunk$set(dev = c("png", "cairo_pdf"),
+  fig.process = function(x, options) {
+    if (grepl("\\.pdf$", x)) {
+      nm <- get0("pdf_names", envir = knitr::knit_global())[[options$label]]
+      suffix <- if (!is.null(nm) && length(nm) >= options$fig.cur) paste0("_", nm[options$fig.cur])
+                else if (isTRUE(options$fig.num > 1)) paste0("-", options$fig.cur) else ""
+      file.copy(x, file.path(fig_out, paste0(options$label, suffix, ".pdf")), overwrite = TRUE)
+    }
+    x
+  })
 ```
 
 # Overview
@@ -740,6 +762,8 @@ if (nrow(conflicts) > 0 || nrow(dups) > 0)
 that is very strongly correlated in only one or two cancers will rank lower than a
 moderately but consistently correlated gene. GO over-representation is limited to
 annotated genes, and many top MANCR correlates are lncRNAs without GO terms.
+
+All figures are also saved as PDF files in ``r fig_out`/`, one file per figure, named after the code chunk that draws it.
 
 <details><summary>Session info</summary>
 ```{r session-info, echo = FALSE}

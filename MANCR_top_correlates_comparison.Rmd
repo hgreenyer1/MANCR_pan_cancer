@@ -1,0 +1,482 @@
+---
+title: "MANCR co-expression across TCGA cancers: comparison of top correlated genes"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    number_sections: true
+    theme: flatly
+    code_folding: hide
+    self_contained: true
+params:
+  data_dir: "."
+  file_pattern: "_MANCR_coexpression\\.csv$"
+  top_n: 50
+  padj_cutoff: 0.05
+  min_recurrence_heatmap: 2
+  max_genes_heatmap: 30
+  out_dir: "results"
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 150)
+suppressPackageStartupMessages({
+  library(readr); library(dplyr); library(tidyr); library(purrr)
+  library(stringr); library(ggplot2); library(scales); library(DT); library(knitr)
+})
+
+# Colours: positive = red, negative = blue (diverging pair, grey midpoint)
+col_pos <- "#ec4647"; col_neg <- "#257de0"; col_mid <- "#efefef"
+dir_cols <- c(Positive = col_pos, Negative = col_neg)
+panel_lab <- function(d) factor(paste(d, "correlations"), levels = c("Positive correlations", "Negative correlations"))
+
+theme_report <- theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(colour = "grey92", linewidth = 0.3),
+        strip.text = element_text(face = "bold", size = 11),
+        plot.title = element_text(face = "bold"),
+        plot.title.position = "plot",
+        legend.position = "bottom")
+theme_set(theme_report)
+
+dir.create(params$out_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+# Overview
+
+This report takes the genome-wide Spearman correlation results between **MANCR**
+and every other gene in each TCGA project, extracts the **top `r params$top_n`
+positively** and **top `r params$top_n` negatively** correlated genes per cancer,
+and asks:
+
+1. How much do these gene lists overlap between cancers?
+2. Which genes recur across many cancers (a candidate pan-cancer MANCR co-expression
+   signature), and which are cancer-specific?
+
+**Method notes**
+
+* Genes are matched across cancers by Ensembl gene ID (version suffix removed), and
+  shown by gene symbol. A small number of symbols map to more than one Ensembl ID;
+  these are labelled `SYMBOL (ENSG…)` so they are never merged by mistake.
+* Genes with a missing ρ (e.g. not expressed / zero variance in that cancer) are dropped.
+* A gene is only eligible for a top list if its BH-adjusted p-value is
+  < `r params$padj_cutoff` and ρ has the right sign.
+* The top lists are ranked by ρ (most positive / most negative first).
+
+```{r load}
+files <- list.files(params$data_dir, pattern = params$file_pattern, full.names = TRUE)
+stopifnot("No correlation files found - check params$data_dir / file_pattern" = length(files) > 0)
+
+# Cancer abbreviation = text before the first underscore in the file name
+cancer_from_file <- function(f) str_extract(basename(f), "^[A-Za-z0-9]+") |> toupper()
+
+all_cor <- map_dfr(files, function(f) {
+  read_csv(f, show_col_types = FALSE,
+           col_types = cols(gene_id = "c", gene_name = "c", .default = "d")) |>
+    mutate(cancer = cancer_from_file(f))
+}) |>
+  mutate(gene_key = str_remove(gene_id, "\\.\\d+$"))   # strip Ensembl version (keeps _PAR_Y suffix)
+
+# Symbol label: disambiguate symbols that map to >1 Ensembl ID
+label_map <- all_cor |>
+  distinct(gene_key, gene_name) |>
+  group_by(gene_name) |>
+  mutate(gene_label = if (n() > 1) paste0(gene_name, " (", gene_key, ")") else gene_name) |>
+  ungroup() |>
+  distinct(gene_key, .keep_all = TRUE) |>
+  select(gene_key, gene_label)
+
+all_cor <- all_cor |> left_join(label_map, by = "gene_key")
+
+cancers  <- sort(unique(all_cor$cancer))
+n_cancer <- length(cancers)
+```
+
+The analysis includes **`r n_cancer` TCGA projects**: `r paste(cancers, collapse = ", ")`.
+
+```{r overview-table}
+overview <- all_cor |>
+  group_by(Cancer = cancer) |>
+  summarise(`Genes in file` = n(),
+            `Genes with ρ`  = sum(!is.na(rho)),
+            `Sig. positive (FDR<0.05)` = sum(rho > 0 & padj < params$padj_cutoff, na.rm = TRUE),
+            `Sig. negative (FDR<0.05)` = sum(rho < 0 & padj < params$padj_cutoff, na.rm = TRUE),
+            .groups = "drop")
+```
+
+# Extraction of the top `r params$top_n` gene lists
+
+```{r extract}
+top_lists <- all_cor |>
+  filter(!is.na(rho), !is.na(padj), padj < params$padj_cutoff) |>
+  mutate(direction = if_else(rho > 0, "Positive", "Negative")) |>
+  group_by(cancer, direction) |>
+  arrange(desc(abs(rho)), .by_group = TRUE) |>
+  slice_head(n = params$top_n) |>
+  mutate(rank = row_number()) |>
+  ungroup() |>
+  mutate(direction = factor(direction, levels = c("Positive", "Negative")))
+
+write_csv(top_lists |> select(cancer, direction, rank, gene_label, gene_id, rho, p_value, padj),
+          file.path(params$out_dir, "top_gene_lists_per_cancer.csv"))
+
+overview <- overview |>
+  left_join(top_lists |>
+              group_by(Cancer = cancer, direction) |>
+              summarise(r = sprintf("%.2f to %.2f", min(rho), max(rho)), .groups = "drop") |>
+              pivot_wider(names_from = direction, values_from = r,
+                          names_glue = "Top-{params$top_n} {direction} ρ range"),
+            by = "Cancer")
+
+kable(overview, format.args = list(big.mark = ","), align = "lrrrrcc",
+      caption = "Per-cancer summary of the input correlation files and the extracted top lists.")
+```
+
+All extracted lists contain `r params$top_n` genes and every gene in them passes
+FDR < `r params$padj_cutoff`. Note that the strength of the correlations varies a lot
+between cancers (compare the ρ ranges above), so a "top-50" gene in one cancer can
+be considerably weaker than in another.
+
+The complete lists (`cancer`, `direction`, `rank`, gene, ρ, p, FDR) are written to
+``r file.path(params$out_dir, "top_gene_lists_per_cancer.csv")``. The top 10 of each
+list are shown below.
+
+```{r top10-preview}
+top10 <- top_lists |>
+  filter(rank <= 10) |>
+  mutate(cell = sprintf("%s (%.2f)", gene_label, rho)) |>
+  select(direction, cancer, rank, cell) |>
+  pivot_wider(names_from = cancer, values_from = cell)
+
+for (d in levels(top_lists$direction)) {
+  print(kable(top10 |> filter(direction == d) |> select(-direction),
+              caption = paste0("Top 10 ", tolower(d), "ly correlated genes per cancer (ρ in brackets)."),
+              col.names = c("Rank", cancers)))
+}
+```
+
+# How much do the gene lists overlap?
+
+## Pairwise overlap between cancers
+
+For each pair of cancers the number of shared genes in the top-`r params$top_n` lists
+is shown, coloured by the Jaccard index (shared / union). For context: with ~`r
+format(round(median(overview[["Genes with ρ"]]), -3), big.mark = ",")` genes tested,
+two random lists of `r params$top_n` genes would be expected to share only
+~`r signif(params$top_n^2 / median(overview[["Genes with ρ"]]), 1)` genes, so any
+overlap at all is far above chance (hypergeometric p-values in the table below).
+
+```{r pairwise}
+gene_sets <- top_lists |>
+  group_by(direction, cancer) |>
+  summarise(genes = list(gene_key), .groups = "drop")
+
+universe <- all_cor |> filter(!is.na(rho)) |> group_by(cancer) |>
+  summarise(keys = list(unique(gene_key)), .groups = "drop")
+uni <- setNames(universe$keys, universe$cancer)
+
+pairwise <- gene_sets |>
+  inner_join(gene_sets, by = "direction", suffix = c("_a", "_b"), relationship = "many-to-many") |>
+  mutate(shared  = map2_int(genes_a, genes_b, \(a, b) length(intersect(a, b))),
+         union   = map2_int(genes_a, genes_b, \(a, b) length(union(a, b))),
+         jaccard = shared / union,
+         N       = map2_int(cancer_a, cancer_b, \(a, b) length(intersect(uni[[a]], uni[[b]]))),
+         # P(overlap >= shared) for two lists of top_n genes drawn from N common genes
+         p_hyper = phyper(shared - 1, params$top_n, N - params$top_n, params$top_n, lower.tail = FALSE)) |>
+  select(direction, cancer_a, cancer_b, shared, jaccard, N, p_hyper)
+
+# Order cancers by hierarchical clustering on (positive + negative) Jaccard similarity
+jmat <- pairwise |> group_by(cancer_a, cancer_b) |> summarise(j = mean(jaccard), .groups = "drop") |>
+  pivot_wider(names_from = cancer_b, values_from = j) |> tibble::column_to_rownames("cancer_a") |> as.matrix()
+cancer_order <- rownames(jmat)[hclust(as.dist(1 - jmat[cancers, cancers]), method = "average")$order]
+```
+
+```{r pairwise-heatmap, fig.width = 11, fig.height = 5.6, fig.cap = "Pairwise overlap of top-50 gene lists. Numbers = shared genes; colour = Jaccard index. The diagonal (a list compared with itself) is left blank. Cancers ordered by clustering on overall similarity."}
+pairwise |>
+  mutate(across(c(cancer_a, cancer_b), \(x) factor(x, levels = cancer_order)),
+         jaccard = if_else(cancer_a == cancer_b, NA_real_, jaccard),
+         lab = if_else(cancer_a == cancer_b, "", as.character(shared))) |>
+  ggplot(aes(cancer_a, cancer_b, fill = jaccard)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = lab, colour = jaccard > 0.1), size = 3.6, show.legend = FALSE) +
+  scale_colour_manual(values = c(`TRUE` = "white", `FALSE` = "grey20"), na.value = "grey20") +
+  scale_fill_gradient(low = "#eef5fd", high = "#0e3d7e", na.value = "grey97",
+                      limits = c(0, NA), name = "Jaccard index") +
+  facet_wrap(~ panel_lab(direction)) +
+  coord_equal() +
+  labs(x = NULL, y = NULL, title = "Overlap of top-50 MANCR-correlated gene lists between cancers") +
+  theme(panel.grid = element_blank(), axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.key.width = unit(1.5, "cm"))
+```
+
+```{r pairwise-summary}
+pair_summary <- pairwise |>
+  filter(as.character(cancer_a) < as.character(cancer_b)) |>
+  group_by(Direction = direction) |>
+  summarise(`Cancer pairs` = n(),
+            `Pairs sharing ≥1 gene` = sum(shared > 0),
+            `Median shared genes` = median(shared),
+            `Max shared genes` = max(shared),
+            `Most similar pair` = paste(cancer_a, cancer_b, sep = " vs ")[which.max(shared)],
+            `Median Jaccard` = round(median(jaccard), 3),
+            `Pairs with p_hyper < 0.05 (BH)` = sum(p.adjust(p_hyper, "BH") < 0.05),
+            .groups = "drop")
+kable(pair_summary, caption = "Summary of all pairwise comparisons (each unordered pair counted once).")
+
+write_csv(pairwise |> filter(as.character(cancer_a) < as.character(cancer_b)),
+          file.path(params$out_dir, "pairwise_overlap.csv"))
+```
+
+## How often do genes recur?
+
+For every gene that appears in at least one top list, we count how many cancers it
+appears in. The grey line gives the number of genes expected under a null model
+in which each cancer's top-`r params$top_n` list is a random draw from the genes
+tested in that cancer.
+
+```{r recurrence}
+recurrence <- top_lists |>
+  group_by(direction, gene_key, gene_label) |>
+  summarise(n_cancers = n_distinct(cancer), .groups = "drop")
+
+# Null expectation: P(gene in exactly k lists) under independent random draws
+expected_counts <- function() {
+  N <- length(Reduce(union, uni))
+  p <- sapply(cancers, \(c) params$top_n / length(uni[[c]]))
+  # Poisson-binomial distribution via convolution
+  dist <- 1
+  for (pi in p) dist <- c(dist * (1 - pi), 0) + c(0, dist * pi)
+  tibble(n_cancers = 0:n_cancer, expected = N * dist)
+}
+expected <- expected_counts() |> filter(n_cancers >= 1)
+
+rec_counts <- recurrence |> count(direction, n_cancers, name = "observed") |>
+  complete(direction, n_cancers = 1:n_cancer, fill = list(observed = 0)) |>
+  left_join(expected, by = "n_cancers")
+```
+
+```{r recurrence-plot, fig.width = 10, fig.height = 4.2, fig.cap = "Number of genes found in the top-50 list of exactly k cancers (bars, log scale; no bar = no genes) versus the number expected by chance (grey points/line, floored at 0.01 for display)."}
+ggplot(rec_counts, aes(n_cancers, observed)) +
+  geom_rect(data = \(d) filter(d, observed > 0),
+            aes(xmin = n_cancers - 0.38, xmax = n_cancers + 0.38, ymin = 0.01, ymax = observed, fill = direction)) +
+  geom_text(data = \(d) filter(d, observed > 0), aes(label = observed), vjust = -0.4, size = 3.3, colour = "grey20") +
+  geom_line(aes(y = pmax(expected, 0.01), group = 1), colour = "grey45", linewidth = 0.6) +
+  geom_point(aes(y = pmax(expected, 0.01)), colour = "grey45", size = 2) +
+  scale_fill_manual(values = dir_cols, guide = "none") +
+  scale_x_continuous(breaks = 1:n_cancer, minor_breaks = NULL) +
+  scale_y_log10(labels = label_number(accuracy = 0.01, drop0trailing = TRUE),
+                breaks = 10^(-2:3), expand = expansion(mult = c(0.02, 0.12))) +
+  facet_wrap(~ panel_lab(direction)) +
+  labs(x = "Number of cancers in which the gene is a top-50 hit",
+       y = "Number of genes (log scale)",
+       title = "Recurrence of top-50 genes across cancers vs. chance expectation")
+```
+
+```{r recurrence-text}
+rec_txt <- recurrence |> group_by(direction) |>
+  summarise(total = n(), multi = sum(n_cancers >= 2), half = sum(n_cancers >= ceiling(n_cancer / 2)),
+            .groups = "drop")
+exp_multi <- sum(expected$expected[expected$n_cancers >= 2])
+```
+
+* **Positive lists:** `r rec_txt$total[rec_txt$direction == "Positive"]` distinct genes across
+  `r n_cancer * params$top_n` list slots; `r rec_txt$multi[rec_txt$direction == "Positive"]`
+  recur in ≥2 cancers and `r rec_txt$half[rec_txt$direction == "Positive"]` in ≥`r ceiling(n_cancer / 2)`.
+* **Negative lists:** `r rec_txt$total[rec_txt$direction == "Negative"]` distinct genes;
+  `r rec_txt$multi[rec_txt$direction == "Negative"]` recur in ≥2 cancers and
+  `r rec_txt$half[rec_txt$direction == "Negative"]` in ≥`r ceiling(n_cancer / 2)`.
+* Under the random-list null only ~`r signif(exp_multi, 2)` genes would be expected in ≥2 lists.
+
+# Frequently recurring genes
+
+## Recurrent genes across cancers
+
+The heatmap shows the genes that appear in the top-`r params$top_n` list of at least
+`r params$min_recurrence_heatmap` cancers (up to `r params$max_genes_heatmap` per direction).
+Tile colour is the **Spearman ρ with MANCR in that cancer** (taken from the full
+results, so it is shown even when the gene did not make the top list there); a
+black dot marks cancers where the gene **is** a top-`r params$top_n` hit. The bar
+on the right shows the number of cancers in which it is a top hit.
+
+```{r heatmap-data}
+hm_genes <- recurrence |>
+  filter(n_cancers >= params$min_recurrence_heatmap) |>
+  left_join(all_cor |> group_by(gene_key) |> summarise(med_rho = median(rho, na.rm = TRUE)), by = "gene_key") |>
+  group_by(direction) |>
+  arrange(desc(n_cancers), desc(abs(med_rho)), .by_group = TRUE) |>
+  slice_head(n = params$max_genes_heatmap) |>
+  mutate(gene_order = row_number()) |>
+  ungroup()
+
+# If too few genes pass the threshold, fall back to genes found in >= 2 cancers
+if (nrow(hm_genes) == 0) message("No gene reaches min_recurrence_heatmap; lower the parameter.")
+
+hm <- hm_genes |>
+  select(direction, gene_key, gene_label, n_cancers, gene_order) |>
+  crossing(cancer = cancers) |>
+  left_join(all_cor |> select(cancer, gene_key, rho), by = c("cancer", "gene_key")) |>
+  left_join(top_lists |> transmute(cancer, gene_key, direction, in_top = TRUE),
+            by = c("cancer", "gene_key", "direction")) |>
+  mutate(in_top = coalesce(in_top, FALSE),
+         row_id = paste(direction, gene_label),
+         cancer = factor(cancer, levels = cancer_order))
+
+row_levels <- hm_genes |> arrange(direction, desc(gene_order)) |>
+  mutate(row_id = paste(direction, gene_label)) |> pull(row_id)
+hm <- hm |> mutate(row_id = factor(row_id, levels = row_levels))
+lim <- max(abs(hm$rho), na.rm = TRUE)
+n_rows <- hm_genes |> count(direction) |> pull(n) |> max()
+```
+
+```{r heatmap-plot, fig.width = 10.5, fig.height = max(4, 1.2 + 0.2 * n_rows), fig.cap = "Recurrent top-50 genes. Tile colour = MANCR–gene Spearman ρ in each cancer; dot = gene is in that cancer's top-50 list; bars = number of cancers in which the gene is a top-50 hit."}
+strip_names <- \(x) str_remove(x, "^(Positive|Negative) ")
+
+p_tiles <- ggplot(hm, aes(cancer, row_id)) +
+  geom_tile(aes(fill = rho), colour = "white", linewidth = 0.6) +
+  geom_point(data = filter(hm, in_top), size = 1.3, colour = "black") +
+  scale_fill_gradient2(low = col_neg, mid = col_mid, high = col_pos, midpoint = 0,
+                       limits = c(-lim, lim), na.value = "grey85", name = "Spearman rho") +
+  scale_y_discrete(labels = strip_names) +
+  facet_wrap(~ panel_lab(direction), scales = "free_y") +
+  labs(x = NULL, y = NULL, title = "Genes recurring in the top-50 lists of multiple cancers") +
+  theme(panel.grid = element_blank(), axis.text.x = element_text(angle = 45, hjust = 1),
+        axis.text.y = element_text(size = 8), legend.key.width = unit(1.5, "cm"))
+
+p_tiles
+```
+
+```{r recurrent-bar, fig.width = 10.5, fig.height = max(4, 1.2 + 0.2 * n_rows), fig.cap = "Number of cancers (out of the total analysed) in which each recurrent gene is a top-50 hit."}
+hm_genes |>
+  mutate(row_id = factor(paste(direction, gene_label), levels = row_levels)) |>
+  ggplot(aes(n_cancers, row_id, fill = direction)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = n_cancers), hjust = -0.3, size = 3, colour = "grey20") +
+  scale_fill_manual(values = dir_cols, guide = "none") +
+  scale_y_discrete(labels = strip_names) +
+  scale_x_continuous(limits = c(0, n_cancer + 0.6), breaks = 0:n_cancer, expand = c(0, 0)) +
+  facet_wrap(~ panel_lab(direction), scales = "free_y") +
+  labs(x = paste0("Number of cancers (of ", n_cancer, ") with gene in top-50"), y = NULL,
+       title = "Recurrence count of the genes in the heatmap") +
+  theme(axis.text.y = element_text(size = 8), panel.grid.major.y = element_blank())
+```
+
+## Ranked table of recurrent genes
+
+Every gene that appears in at least one top-`r params$top_n` list, ranked by:
+
+1. number of cancers in which it is a top-`r params$top_n` hit (descending), then
+2. number of cancers in which it is significantly correlated in the **same direction**
+   (FDR < `r params$padj_cutoff`, using the full results), then
+3. absolute median ρ across all cancers.
+
+Column definitions: **Top-50 in** = cancers where the gene is in the top list;
+**Sig. same dir.** = cancers (of `r n_cancer`) where it is significantly correlated in
+the same direction, whether or not it made the top list; **Median / min / max ρ** =
+across all cancers; **Mean rank** = mean position within the top lists in which it
+appears (1 = strongest); **Opposite top list** = cancers where the same gene is a
+top hit in the *opposite* direction (discordant behaviour).
+
+```{r ranked-table}
+consistency <- all_cor |>
+  filter(!is.na(rho)) |>
+  group_by(gene_key) |>
+  summarise(median_rho = median(rho), min_rho = min(rho), max_rho = max(rho),
+            n_sig_pos = sum(rho > 0 & padj < params$padj_cutoff, na.rm = TRUE),
+            n_sig_neg = sum(rho < 0 & padj < params$padj_cutoff, na.rm = TRUE),
+            n_tested = n(), .groups = "drop")
+
+opp <- top_lists |>
+  group_by(gene_key, direction) |>
+  summarise(cancers = paste(sort(cancer), collapse = ", "), .groups = "drop") |>
+  mutate(direction = if_else(direction == "Positive", "Negative", "Positive"))
+
+ranked <- top_lists |>
+  group_by(direction, gene_key, gene_label, gene_id_example = gene_id) |>
+  summarise(n_top = n_distinct(cancer),
+            cancers_top = paste(sort(cancer), collapse = ", "),
+            mean_rank = mean(rank), .groups = "drop") |>
+  group_by(direction, gene_key) |> slice(1) |> ungroup() |>
+  left_join(consistency, by = "gene_key") |>
+  left_join(opp |> rename(opposite = cancers), by = c("gene_key", "direction")) |>
+  mutate(n_sig_same = if_else(direction == "Positive", n_sig_pos, n_sig_neg),
+         direction = as.character(direction)) |>
+  arrange(desc(n_top), desc(n_sig_same), desc(abs(median_rho))) |>
+  mutate(rank = row_number()) |>
+  transmute(Rank = rank, Gene = gene_label, `Ensembl ID` = gene_key, Direction = direction,
+            `N top-50` = n_top, `Top-50 in` = cancers_top,
+            `Sig. same dir.` = paste0(n_sig_same, "/", n_tested),
+            `Median ρ` = round(median_rho, 3), `Min ρ` = round(min_rho, 3), `Max ρ` = round(max_rho, 3),
+            `Mean rank` = round(mean_rank, 1),
+            `Opposite top list` = coalesce(opposite, ""))
+
+write_csv(ranked, file.path(params$out_dir, "ranked_recurrent_genes.csv"))
+
+datatable(ranked, rownames = FALSE, filter = "top",
+          extensions = "Buttons",
+          options = list(pageLength = 25, scrollX = TRUE, dom = "Bfrtip",
+                         buttons = c("copy", "csv", "excel"),
+                         order = list(list(0, "asc")))) |>
+  formatStyle("Direction", color = styleEqual(c("Positive", "Negative"), c(col_pos, col_neg)),
+              fontWeight = "bold") |>
+  formatStyle("N top-50", background = styleColorBar(c(0, n_cancer), "#cce3fd"),
+              backgroundSize = "95% 70%", backgroundRepeat = "no-repeat", backgroundPosition = "center")
+```
+
+The full table is also saved as ``r file.path(params$out_dir, "ranked_recurrent_genes.csv")``.
+
+## Discordant genes
+
+Genes that are a top-`r params$top_n` **positive** correlate in at least one cancer
+but a top-`r params$top_n` **negative** correlate in another.
+
+```{r discordant, results = "asis"}
+discordant <- ranked |>
+  filter(Direction == "Positive", `Opposite top list` != "") |>
+  transmute(Gene, `Ensembl ID`, `Top-50 positive in` = `Top-50 in`,
+            `Top-50 negative in` = `Opposite top list`, `Median ρ`)
+if (nrow(discordant) == 0) {
+  cat("No gene appears in a positive top list in one cancer and a negative top list in another.\n")
+} else {
+  kable(discordant, caption = "Genes with opposite-direction top-50 membership across cancers.")
+}
+```
+
+# Summary
+
+```{r summary-bullets, results = "asis"}
+top_pos <- ranked |> filter(Direction == "Positive") |> slice_head(n = 5)
+top_neg <- ranked |> filter(Direction == "Negative") |> slice_head(n = 5)
+fmt <- \(d) paste0("**", d$Gene, "** (", d$`N top-50`, "/", n_cancer, ")", collapse = ", ")
+best_pair <- pair_summary |> select(Direction, `Most similar pair`, `Max shared genes`)
+
+cat(sprintf("* %d TCGA cancers were analysed; top-%d positive and negative MANCR co-expressed genes were extracted per cancer.\n",
+            n_cancer, params$top_n))
+cat(sprintf("* Positive lists share a median of %s genes per cancer pair (max %s, %s); negative lists a median of %s (max %s, %s).\n",
+            pair_summary$`Median shared genes`[1], best_pair$`Max shared genes`[1], best_pair$`Most similar pair`[1],
+            pair_summary$`Median shared genes`[2], best_pair$`Max shared genes`[2], best_pair$`Most similar pair`[2]))
+cat(sprintf("* Most recurrent **positive** correlates: %s.\n", fmt(top_pos)))
+cat(sprintf("* Most recurrent **negative** correlates: %s.\n", fmt(top_neg)))
+cat(sprintf("* %d gene(s) are top-%d hits in opposite directions in different cancers.\n",
+            nrow(discordant), params$top_n))
+m_pos <- rec_txt$multi[rec_txt$direction == "Positive"]; m_neg <- rec_txt$multi[rec_txt$direction == "Negative"]
+cat(sprintf("* %d positive and %d negative genes recur in ≥2 cancers (≈%.1f expected by chance per direction); %s.\n",
+            m_pos, m_neg, exp_multi,
+            if (m_pos > m_neg) "positive co-expression is more conserved across cancers than negative co-expression"
+            else if (m_neg > m_pos) "negative co-expression is more conserved across cancers than positive co-expression"
+            else "positive and negative lists are similarly conserved"))
+```
+
+**Output files** (in ``r params$out_dir`/`):
+
+* `top_gene_lists_per_cancer.csv` – the extracted top-`r params$top_n` lists
+* `pairwise_overlap.csv` – shared gene counts, Jaccard index and hypergeometric p for every cancer pair
+* `ranked_recurrent_genes.csv` – the ranked gene table above
+
+<details><summary>Session info</summary>
+```{r session-info, echo = FALSE}
+sessionInfo()
+```
+</details>

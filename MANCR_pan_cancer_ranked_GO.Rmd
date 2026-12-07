@@ -1,0 +1,423 @@
+---
+title: "Pan-cancer ranking of MANCR co-expressed genes and GO enrichment of the top 100"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    number_sections: true
+    theme: flatly
+    code_folding: hide
+    self_contained: true
+params:
+  data_dir: "."
+  file_pattern: "_MANCR_coexpression\\.csv$"
+  padj_cutoff: 0.05
+  n_top: 100
+  rank_order: "descending"   # "descending" = most positive summed rho first; "ascending" = most negative first
+  go_min_size: 10
+  go_max_size: 500
+  go_padj_cutoff: 0.05
+  out_dir: "results_ranked_GO"
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 150)
+suppressPackageStartupMessages({
+  library(readr); library(dplyr); library(tidyr); library(purrr); library(stringr)
+  library(ggplot2); library(scales); library(DT); library(knitr)
+  # Annotation packages are used via :: (not attached) so they do not mask dplyr::select
+  requireNamespace("AnnotationDbi"); requireNamespace("org.Hs.eg.db"); requireNamespace("GO.db")
+})
+
+col_pos <- "#ec4647"; col_neg <- "#257de0"; col_mid <- "#efefef"; col_ns <- "#b5b5b5"
+
+theme_set(theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(colour = "grey92", linewidth = 0.3),
+        strip.text = element_text(face = "bold", size = 11),
+        plot.title = element_text(face = "bold"),
+        plot.title.position = "plot",
+        legend.position = "bottom"))
+
+dir.create(params$out_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+# Overview
+
+This report combines the genome-wide MANCR Spearman correlation results from all
+TCGA projects into **one pan-cancer ranking of genes**, takes the
+**top `r params$n_top`** genes, and tests them for **Gene Ontology (GO) enrichment**.
+
+**Steps**
+
+1. **Significance filter:** keep only correlations with BH-adjusted p-value
+   **padj < `r params$padj_cutoff`** in each cancer.
+2. **Pan-cancer score:** for every gene, add up its significant ρ values across all
+   cancers: **score = Σ ρ (significant correlations only)**. A non-significant or
+   missing correlation contributes 0. Direction switches between cancers are not
+   treated specially: a negative ρ simply subtracts from the score. Genes are ranked
+   by this score (`r if (params$rank_order == "descending") "highest first, i.e. the most consistently and strongly positively correlated genes" else "lowest first, i.e. the most consistently and strongly negatively correlated genes"`).
+   Because the score is a sum, it rewards genes that are **both** strongly correlated
+   **and** significant in many cancers.
+3. **Top `r params$n_top`** genes are exported as a table and shown as a heatmap.
+4. **GO over-representation analysis** (BP, MF, CC) of the top `r params$n_top`
+   genes against a background of all genes measured in the data.
+
+```{r load}
+files <- list.files(params$data_dir, pattern = params$file_pattern, full.names = TRUE)
+stopifnot("No correlation files found - check params$data_dir / file_pattern" = length(files) > 0)
+
+all_cor <- map_dfr(files, function(f) {
+  read_csv(f, show_col_types = FALSE,
+           col_types = cols(gene_id = "c", gene_name = "c", .default = "d")) |>
+    mutate(cancer = str_extract(basename(f), "^[A-Za-z0-9]+") |> toupper())
+}) |>
+  mutate(gene_key = str_remove(gene_id, "\\.\\d+$"))   # Ensembl ID without version
+
+# One symbol per Ensembl ID; disambiguate symbols shared by several IDs
+label_map <- all_cor |>
+  distinct(gene_key, gene_name) |>
+  distinct(gene_key, .keep_all = TRUE) |>
+  group_by(gene_name) |>
+  mutate(gene_label = if (n() > 1) paste0(gene_name, " (", gene_key, ")") else gene_name) |>
+  ungroup()
+all_cor <- all_cor |> left_join(label_map |> select(gene_key, gene_label), by = "gene_key")
+
+cancers  <- sort(unique(all_cor$cancer))
+n_cancer <- length(cancers)
+tested   <- all_cor |> filter(!is.na(rho))
+```
+
+The analysis includes **`r n_cancer` TCGA projects**: `r paste(cancers, collapse = ", ")`.
+
+# Step 1: filter for padj < `r params$padj_cutoff`
+
+```{r filter}
+sig_cor <- all_cor |> filter(!is.na(rho), !is.na(padj), padj < params$padj_cutoff)
+
+filter_tab <- tested |> count(Cancer = cancer, name = "Genes with ρ") |>
+  left_join(sig_cor |> group_by(Cancer = cancer) |>
+              summarise(Positive = sum(rho > 0), Negative = sum(rho < 0), .groups = "drop"),
+            by = "Cancer") |>
+  mutate(across(c(Positive, Negative), \(x) coalesce(x, 0L)),
+         `% kept` = sprintf("%.1f%%", 100 * (Positive + Negative) / `Genes with ρ`))
+
+kable(filter_tab, format.args = list(big.mark = ","), align = "lrrrr",
+      col.names = c("Cancer", "Genes with ρ", paste0("Positive, padj < ", params$padj_cutoff),
+                    paste0("Negative, padj < ", params$padj_cutoff), "% kept"),
+      caption = "Genes retained per cancer after the significance filter.")
+```
+
+`r format(nrow(sig_cor), big.mark = ",")` of `r format(nrow(tested), big.mark = ",")`
+gene–cancer correlations (`r sprintf("%.1f%%", 100 * nrow(sig_cor) / nrow(tested))`)
+pass the filter, covering `r format(n_distinct(sig_cor$gene_key), big.mark = ",")` distinct genes.
+
+# Step 2: pan-cancer ranking
+
+```{r rank}
+ranked <- sig_cor |>
+  group_by(gene_key, gene_label) |>
+  summarise(score       = sum(rho),
+            n_sig       = n(),
+            n_pos       = sum(rho > 0),
+            n_neg       = sum(rho < 0),
+            mean_sig_rho = mean(rho),
+            cancers_pos = paste(sort(cancer[rho > 0]), collapse = ", "),
+            cancers_neg = paste(sort(cancer[rho < 0]), collapse = ", "),
+            .groups = "drop") |>
+  mutate(direction_switch = n_pos > 0 & n_neg > 0)
+
+ranked <- if (params$rank_order == "descending") {
+  arrange(ranked, desc(score), desc(n_sig))
+} else {
+  arrange(ranked, score, desc(n_sig))
+}
+ranked <- ranked |> mutate(rank = row_number(), .before = 1)
+
+# Wide table of rho per cancer (significant only; NA = not significant / not measured)
+rho_wide <- sig_cor |> select(gene_key, cancer, rho) |>
+  pivot_wider(names_from = cancer, values_from = rho)
+
+write_csv(ranked |> left_join(rho_wide, by = "gene_key"),
+          file.path(params$out_dir, "all_genes_pan_cancer_ranking.csv"))
+```
+
+All `r format(nrow(ranked), big.mark = ",")` genes with at least one significant
+correlation are ranked; the complete list is saved as
+``r file.path(params$out_dir, "all_genes_pan_cancer_ranking.csv")``.
+
+```{r score-dist, fig.width = 9, fig.height = 3.8, fig.cap = "Distribution of the pan-cancer score (sum of significant ρ) over all ranked genes. The shaded region marks the top-ranked genes taken forward."}
+cut_score <- ranked$score[params$n_top]
+ggplot(ranked, aes(score)) +
+  annotate("rect", xmin = if (params$rank_order == "descending") cut_score else -Inf,
+           xmax = if (params$rank_order == "descending") Inf else cut_score,
+           ymin = 0, ymax = Inf, fill = if (params$rank_order == "descending") col_pos else col_neg, alpha = 0.12) +
+  geom_histogram(binwidth = 0.05, fill = "grey45", colour = NA) +
+  geom_vline(xintercept = cut_score, linetype = "dashed", colour = "grey20", linewidth = 0.4) +
+  annotate("text", x = cut_score, y = Inf, vjust = 1.5,
+           hjust = if (params$rank_order == "descending") -0.05 else 1.05, size = 3.3,
+           label = sprintf("top %d: score %s %.2f", params$n_top,
+                           if (params$rank_order == "descending") "≥" else "≤", cut_score)) +
+  scale_y_sqrt() +
+  labs(x = "Pan-cancer score (Σ significant ρ)", y = "Number of genes (square-root scale)",
+       title = "Pan-cancer MANCR co-expression score of all genes")
+```
+
+# Step 3: top `r params$n_top` genes
+
+```{r top-table}
+top <- ranked |> slice_head(n = params$n_top)
+top_out <- top |> left_join(rho_wide, by = "gene_key")
+write_csv(top_out, file.path(params$out_dir, paste0("top", params$n_top, "_ranked_genes.csv")))
+
+top_dt <- top_out |>
+  transmute(Rank = rank, Gene = gene_label, `Ensembl ID` = gene_key,
+            `Score (Σρ)` = round(score, 3),
+            `N sig. cancers` = paste0(n_sig, "/", n_cancer),
+            `Mean sig. ρ` = round(mean_sig_rho, 3),
+            `Direction switch` = if_else(direction_switch, paste0("Yes (neg. in ", cancers_neg, ")"), "No"),
+            across(all_of(cancers), \(x) round(x, 3)))
+
+datatable(top_dt, rownames = FALSE, filter = "top", extensions = "Buttons",
+          caption = paste0("Top ", params$n_top, " genes by pan-cancer score. Per-cancer columns show the significant ρ (blank = not significant)."),
+          options = list(pageLength = 25, scrollX = TRUE, dom = "Bfrtip",
+                         buttons = c("copy", "csv", "excel"))) |>
+  formatStyle(cancers,
+              backgroundColor = styleInterval(c(-0.4, -0.2, 0, 0.2, 0.4),
+                                              c("#9dc8f7", "#cce3fd", "#eef5fd", "#fde4e4", "#f9b9b9", "#f48a8b")))
+```
+
+```{r top-stats}
+n_switch <- sum(top$direction_switch)
+n_all9 <- sum(top$n_sig == n_cancer)
+```
+
+Of the top `r params$n_top` genes, **`r n_all9`** are significantly correlated with
+MANCR in all `r n_cancer` cancers, and **`r n_switch`** switch direction
+(significant with the opposite sign in at least one cancer). The table is saved as
+``r file.path(params$out_dir, paste0("top", params$n_top, "_ranked_genes.csv"))``.
+
+## Heatmap
+
+```{r heatmap-prep}
+hm <- top |>
+  select(rank, gene_key, gene_label, score) |>
+  crossing(cancer = cancers) |>
+  left_join(sig_cor |> select(cancer, gene_key, rho), by = c("cancer", "gene_key"))
+
+# Order cancers by clustering their rho profiles over the top genes (NA -> 0)
+mat <- hm |> mutate(rho = coalesce(rho, 0)) |> select(gene_key, cancer, rho) |>
+  pivot_wider(names_from = cancer, values_from = rho) |> select(-gene_key) |> as.matrix()
+cancer_order <- colnames(mat)[hclust(dist(t(mat)), method = "average")$order]
+
+gene_levels <- rev(paste0(top$rank, ". ", top$gene_label))
+hm <- hm |> mutate(gene = factor(paste0(rank, ". ", gene_label), levels = gene_levels),
+                   cancer = factor(cancer, levels = c(cancer_order, "Score")))
+lim <- max(abs(hm$rho), na.rm = TRUE)
+```
+
+```{r heatmap, fig.width = 8, fig.height = 3 + 0.16 * params$n_top, fig.cap = paste0("Spearman ρ between MANCR and each of the top ", params$n_top, " genes in each cancer. Grey = not significant (padj ≥ ", params$padj_cutoff, ") or not measured. Genes are in rank order (top = rank 1); cancers are ordered by clustering. The right-hand column gives the pan-cancer score (Σρ).")}
+ggplot(hm, aes(cancer, gene)) +
+  geom_tile(aes(fill = rho), colour = "white", linewidth = 0.4) +
+  geom_text(data = distinct(hm, gene, score) |> mutate(cancer = factor("Score", levels = levels(hm$cancer))),
+            aes(label = sprintf("%.2f", score)), size = 2.6, colour = "grey20") +
+  scale_x_discrete(drop = FALSE, position = "top", labels = \(x) if_else(x == "Score", "Σρ", x)) +
+  scale_fill_gradient2(low = col_neg, mid = col_mid, high = col_pos, midpoint = 0,
+                       limits = c(-lim, lim), na.value = col_ns, name = "Spearman rho") +
+  labs(x = NULL, y = NULL,
+       title = paste0("Top ", params$n_top, " pan-cancer MANCR co-expressed genes")) +
+  theme(panel.grid = element_blank(),
+        axis.text.y = element_text(size = 7),
+        axis.text.x.top = element_text(angle = 45, hjust = 0, face = "bold"),
+        legend.key.width = unit(1.4, "cm"))
+```
+
+# Step 4: GO enrichment of the top `r params$n_top` genes
+
+**Method.** A standard over-representation analysis (the same statistic as
+`clusterProfiler::enrichGO`): for each GO term, a one-sided hypergeometric test asks
+whether more of the top `r params$n_top` genes are annotated to it than expected
+from the background, followed by Benjamini–Hochberg correction within each ontology.
+
+* **Annotation:** `org.Hs.eg.db` (version `r packageVersion("org.Hs.eg.db")`),
+  mapping by Ensembl gene ID. Genes inherit all ancestor terms of their annotations
+  (`GOALL`).
+* **Background (universe):** all genes measured (non-missing ρ) in at least one cancer
+  **that have any GO annotation**, i.e. the genes that could have appeared in the top
+  list. (The input files cover almost the whole annotated genome, so this is very close
+  to a whole-genome background.)
+* Terms with fewer than `r params$go_min_size` or more than `r params$go_max_size`
+  annotated background genes are excluded (very small terms are unstable, very large
+  ones uninformative).
+* Significant terms: BH-adjusted p < `r params$go_padj_cutoff`.
+
+```{r go-annot}
+universe_keys <- unique(tested$gene_key)
+universe_keys <- universe_keys[str_detect(universe_keys, "^ENSG\\d+$")]   # drop e.g. _PAR_Y duplicates
+
+go_map <- suppressMessages(AnnotationDbi::select(org.Hs.eg.db::org.Hs.eg.db, keys = universe_keys,
+                                                 columns = c("GOALL", "ONTOLOGYALL"),
+                                                 keytype = "ENSEMBL")) |>
+  filter(!is.na(GOALL)) |>
+  distinct(gene_key = ENSEMBL, go_id = GOALL, ontology = ONTOLOGYALL)
+
+universe_go <- unique(go_map$gene_key)
+top_keys    <- top$gene_key
+top_go      <- intersect(top_keys, universe_go)
+not_annot   <- top |> filter(!gene_key %in% universe_go)
+```
+
+Of the top `r params$n_top` genes, **`r length(top_go)`** have at least one GO
+annotation and enter the test; `r nrow(not_annot)` have none (mostly lncRNAs,
+pseudogenes and novel transcripts):
+`r paste(not_annot$gene_label, collapse = ", ")`.
+The background contains `r format(length(universe_go), big.mark = ",")` annotated genes.
+
+```{r go-test}
+sym <- setNames(label_map$gene_label, label_map$gene_key)
+
+go_res <- go_map |>
+  group_by(ontology, go_id) |>
+  summarise(bg_size = n_distinct(gene_key),
+            hits = list(intersect(unique(gene_key), top_go)),
+            .groups = "drop") |>
+  filter(bg_size >= params$go_min_size, bg_size <= params$go_max_size) |>
+  mutate(count = lengths(hits)) |>
+  filter(count > 0) |>
+  mutate(N = length(universe_go), n = length(top_go),
+         p_value = phyper(count - 1, bg_size, N - bg_size, n, lower.tail = FALSE),
+         fold_enrichment = (count / n) / (bg_size / N)) |>
+  group_by(ontology) |>
+  mutate(padj = p.adjust(p_value, method = "BH")) |>
+  ungroup() |>
+  mutate(term = suppressMessages(AnnotationDbi::mapIds(GO.db::GO.db, go_id, "TERM", "GOID")),
+         gene_ratio = paste0(count, "/", n),
+         bg_ratio = paste0(bg_size, "/", N),
+         genes = map_chr(hits, \(h) paste(sort(sym[h]), collapse = ", ")),
+         ontology = factor(ontology, levels = c("BP", "MF", "CC"))) |>
+  arrange(padj, p_value) |>
+  select(ontology, go_id, term, count, gene_ratio, bg_ratio, fold_enrichment, p_value, padj, genes)
+
+go_sig <- go_res |> filter(padj < params$go_padj_cutoff)
+write_csv(go_res, file.path(params$out_dir, paste0("GO_enrichment_top", params$n_top, "_all_terms.csv")))
+write_csv(go_sig, file.path(params$out_dir, paste0("GO_enrichment_top", params$n_top, "_significant.csv")))
+
+go_sig |> count(Ontology = ontology, name = "Significant terms") |>
+  right_join(tibble(Ontology = factor(c("BP", "MF", "CC"), levels = c("BP", "MF", "CC"))), by = "Ontology") |>
+  mutate(`Significant terms` = coalesce(`Significant terms`, 0L),
+         Description = c(BP = "Biological process", MF = "Molecular function", CC = "Cellular component")[as.character(Ontology)]) |>
+  select(Ontology, Description, `Significant terms`) |>
+  kable(caption = paste0("Number of GO terms with BH-adjusted p < ", params$go_padj_cutoff, "."))
+```
+
+```{r go-plot-prep}
+n_show <- 12
+go_plot <- go_res |>
+  group_by(ontology) |>
+  slice_min(order_by = padj, n = n_show, with_ties = FALSE) |>
+  ungroup() |>
+  mutate(term_short = str_trunc(term, 60),
+         label = paste0(term_short, "  "),
+         sig = padj < params$go_padj_cutoff,
+         ontology_lab = factor(c(BP = "Biological process", MF = "Molecular function",
+                                 CC = "Cellular component")[as.character(ontology)],
+                               levels = c("Biological process", "Molecular function", "Cellular component"))) |>
+  group_by(ontology) |>
+  mutate(label = reorder(paste(label, ontology, sep = "___"), -log10(padj))) |>
+  ungroup()
+```
+
+```{r go-dotplot, fig.width = 10, fig.height = 2 + 0.28 * nrow(go_plot), fig.cap = paste0("Top ", n_show, " GO terms per ontology, ordered by adjusted p-value. x = fold enrichment over background; dot size = number of top-", params$n_top, " genes in the term; colour = −log10(BH-adjusted p). Hollow dots are not significant (padj ≥ ", params$go_padj_cutoff, ").")}
+ggplot(go_plot, aes(fold_enrichment, label)) +
+  geom_segment(aes(x = 0, xend = fold_enrichment, yend = label), colour = "grey85", linewidth = 0.4) +
+  geom_point(aes(size = count, colour = -log10(padj), shape = sig), stroke = 1.2) +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1), guide = "none") +
+  scale_colour_gradient(low = "#b6d5f8", high = "#0e3d7e", name = "−log10(padj)") +
+  scale_size_area(max_size = 7, name = "Genes") +
+  scale_y_discrete(labels = \(x) str_remove(x, "___.*$")) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.08)), limits = c(0, NA)) +
+  facet_grid(ontology_lab ~ ., scales = "free_y", space = "free_y") +
+  labs(x = "Fold enrichment", y = NULL,
+       title = paste0("GO enrichment of the top ", params$n_top, " pan-cancer MANCR co-expressed genes")) +
+  theme(strip.text.y = element_text(angle = 0, hjust = 0), panel.grid.major.y = element_blank(),
+        legend.position = "right")
+```
+
+## Significant GO terms
+
+```{r go-table}
+datatable(go_sig |>
+            transmute(Ontology = ontology, `GO ID` = go_id, Term = term, Genes = count,
+                      `Gene ratio` = gene_ratio, `Bg ratio` = bg_ratio,
+                      `Fold enrich.` = round(fold_enrichment, 2),
+                      `p` = signif(p_value, 3), `padj (BH)` = signif(padj, 3),
+                      `Genes in term` = genes),
+          rownames = FALSE, filter = "top", extensions = "Buttons",
+          options = list(pageLength = 15, scrollX = TRUE, dom = "Bfrtip",
+                         buttons = c("copy", "csv", "excel"),
+                         columnDefs = list(list(width = "380px", targets = 9))))
+```
+
+## Which top genes drive the enrichment?
+
+```{r gene-term, fig.width = 10, fig.height = 4.5, fig.cap = "Membership of top-ranked genes (columns) in the 15 most significant biological-process terms (rows). Only genes in at least one of these terms are shown, ordered by their pan-cancer rank."}
+bp_top <- go_sig |> filter(ontology == "BP") |> slice_head(n = 15)
+if (nrow(bp_top) > 0) {
+  memb <- bp_top |>
+    mutate(gene = str_split(genes, ", ")) |>
+    select(term, padj, gene) |> unnest(gene) |>
+    left_join(top |> select(gene = gene_label, rank), by = "gene") |>
+    mutate(gene = reorder(gene, rank),
+           term = factor(str_trunc(term, 55), levels = rev(unique(str_trunc(bp_top$term, 55)))))
+  ggplot(memb, aes(gene, term)) +
+    geom_tile(fill = col_pos, colour = "white", linewidth = 0.6) +
+    labs(x = "Top-ranked genes (ordered by pan-cancer rank)", y = NULL,
+         title = "Genes contributing to the top biological-process terms") +
+    theme(panel.grid = element_blank(), axis.text.x = element_text(angle = 60, hjust = 1, size = 7.5))
+} else {
+  cat("No significant biological-process terms.")
+}
+```
+
+# Summary
+
+```{r summary, results = "asis"}
+top_bp <- go_sig |> filter(ontology == "BP") |> slice_head(n = 5)
+top_mf <- go_sig |> filter(ontology == "MF") |> slice_head(n = 3)
+top_cc <- go_sig |> filter(ontology == "CC") |> slice_head(n = 3)
+fmt_terms <- \(d) if (nrow(d) == 0) "none" else paste0("*", d$term, "* (padj = ", signif(d$padj, 2), ")", collapse = "; ")
+
+cat(sprintf("* %s of %s gene–cancer correlations passed padj < %s; %s genes had at least one significant correlation and were ranked by their summed ρ.\n",
+            format(nrow(sig_cor), big.mark = ","), format(nrow(tested), big.mark = ","),
+            params$padj_cutoff, format(nrow(ranked), big.mark = ",")))
+cat(sprintf("* Top-ranked genes: %s. The top %d genes have scores from %.2f to %.2f; %d are significant in all %d cancers and %d switch direction.\n",
+            paste0("**", head(top$gene_label, 10), "**", collapse = ", "), params$n_top,
+            max(top$score), min(top$score), n_all9, n_cancer, n_switch))
+cat(sprintf("* GO enrichment (%d annotated genes of the top %d; background %s genes): %d BP, %d MF and %d CC terms at padj < %s.\n",
+            length(top_go), params$n_top, format(length(universe_go), big.mark = ","),
+            sum(go_sig$ontology == "BP"), sum(go_sig$ontology == "MF"), sum(go_sig$ontology == "CC"),
+            params$go_padj_cutoff))
+cat(sprintf("* Leading biological processes: %s.\n", fmt_terms(top_bp)))
+cat(sprintf("* Leading molecular functions: %s.\n", fmt_terms(top_mf)))
+cat(sprintf("* Leading cellular components: %s.\n", fmt_terms(top_cc)))
+```
+
+**Output files** (in ``r params$out_dir`/`):
+
+* `all_genes_pan_cancer_ranking.csv` – every gene with ≥1 significant correlation, with score, counts and per-cancer ρ
+* `top`r params$n_top`_ranked_genes.csv` – the top `r params$n_top` genes
+* `GO_enrichment_top`r params$n_top`_significant.csv` / `_all_terms.csv` – GO results
+
+**Caveats.** Summing ρ favours genes that are significant in many cancers, so a gene
+that is very strongly correlated in only one or two cancers will rank lower than a
+moderately but consistently correlated gene. GO over-representation is limited to
+annotated genes, and many top MANCR correlates are lncRNAs without GO terms.
+
+<details><summary>Session info</summary>
+```{r session-info, echo = FALSE}
+sessionInfo()
+```
+</details>
